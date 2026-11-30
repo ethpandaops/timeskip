@@ -410,7 +410,11 @@ impl<E: EthSpec> Generator<E> {
             self.track_checkpoint_blocks(slot);
             return Ok(());
         }
-        if pre_state.current_epoch() > self.state.current_epoch() {
+        // Only from a block's post-state: after empty slots, the import has to advance the parent state itself
+        // so the store keeps a summary for every skipped slot's state (pruning fails on a gap).
+        if pre_state.current_epoch() > self.state.current_epoch()
+            && self.state.latest_block_header().slot == self.state.slot()
+        {
             self.cache_advanced_state(&mut pre_state)?;
         }
         self.timings.record("advance", started.elapsed());
