@@ -91,8 +91,8 @@ impl IndexRanges {
     pub fn mask(&self, count: usize) -> Vec<bool> {
         let mut mask = vec![false; count];
         for &(first, last) in &self.0 {
-            for index in first..=last.min(count.saturating_sub(1)) {
-                mask[index] = true;
+            for flag in mask.iter_mut().take(last.saturating_add(1)).skip(first) {
+                *flag = true;
             }
         }
         mask

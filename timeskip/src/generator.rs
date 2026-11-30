@@ -331,9 +331,11 @@ impl<E: EthSpec> Generator<E> {
 
     fn proposes(&self, slot: Slot, proposer_index: usize) -> bool {
         match &self.split {
-            Some(split) if slot >= split.slot => {
-                split.proposers.get(proposer_index).copied().unwrap_or(false)
-            }
+            Some(split) if slot >= split.slot => split
+                .proposers
+                .get(proposer_index)
+                .copied()
+                .unwrap_or(false),
             _ => true,
         }
     }
@@ -352,9 +354,13 @@ impl<E: EthSpec> Generator<E> {
         };
 
         let started = Instant::now();
-        let votes =
-            self.signer
-                .attest(&self.harness, &self.state, self.state_root, head_root, members)?;
+        let votes = self.signer.attest(
+            &self.harness,
+            &self.state,
+            self.state_root,
+            head_root,
+            members,
+        )?;
         self.timings.record("attest", started.elapsed());
         self.watermarks.record_slot_attestations(slot, &votes);
 
