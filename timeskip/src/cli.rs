@@ -62,6 +62,64 @@ pub struct Cli {
     /// Skip writing a JSON copy of each block next to its SSZ.
     #[arg(long)]
     pub no_json: bool,
+
+    /// From this slot on, only `--proposers` propose and only `--attesters` attest, sync-sign and
+    /// vote in the PTC; slots whose proposer is outside the set stay empty. Before it, everyone participates.
+    #[arg(long, value_name = "SLOT", requires = "proposers")]
+    pub split_slot: Option<u64>,
+
+    /// Validator indices that propose from `--split-slot` on, e.g. `0-95,128-159` (inclusive ranges).
+    #[arg(long, value_name = "RANGES", value_parser = parse_index_ranges, requires = "split_slot")]
+    pub proposers: Option<IndexRanges>,
+
+    /// Validator indices that attest, sync-sign and vote in the PTC from `--split-slot` on; default `--proposers`.
+    #[arg(long, value_name = "RANGES", value_parser = parse_index_ranges, requires = "split_slot")]
+    pub attesters: Option<IndexRanges>,
+
+    /// Fail unless the head's finalized checkpoint is still a block from before `--split-slot`
+    /// (the minority branch of a split).
+    #[arg(long, requires = "split_slot")]
+    pub expect_prefix_finality: bool,
+}
+
+/// Inclusive validator index ranges from the command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRanges(pub Vec<(usize, usize)>);
+
+impl IndexRanges {
+    /// One flag per validator index below `count`.
+    pub fn mask(&self, count: usize) -> Vec<bool> {
+        let mut mask = vec![false; count];
+        for &(first, last) in &self.0 {
+            for index in first..=last.min(count.saturating_sub(1)) {
+                mask[index] = true;
+            }
+        }
+        mask
+    }
+}
+
+fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
+    let parse = |s: &str| {
+        s.trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid validator index '{s}': {e}"))
+    };
+    let mut ranges = Vec::new();
+    for part in value.split(',').filter(|part| !part.trim().is_empty()) {
+        let (first, last) = match part.split_once('-') {
+            Some((first, last)) => (parse(first)?, parse(last)?),
+            None => (parse(part)?, parse(part)?),
+        };
+        if first > last {
+            return Err(format!("range {part} is empty"));
+        }
+        ranges.push((first, last));
+    }
+    if ranges.is_empty() {
+        return Err("no validator indices given".into());
+    }
+    Ok(IndexRanges(ranges))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
