@@ -386,6 +386,21 @@ impl<E: EthSpec> Generator<E> {
         let spec = self.harness.spec.clone();
         self.sign_slot_duties()?;
         self.harness.set_current_slot(slot);
+        // Import every block at its slot's attestation deadline, too late for proposer boost. With a
+        // boost root, fork choice checks each node on the walk from the justified root against the
+        // boosted block's ancestors, which is quadratic in the unfinalized chain's length. Each
+        // branch has a single chain, so the boost never changes the head; without it, a Gloas
+        // payload is FULL on its own (`should_extend_payload`).
+        let slot_start = self
+            .harness
+            .chain
+            .slot_clock
+            .start_of(slot)
+            .with_context(|| format!("start of slot {slot}"))?;
+        self.harness
+            .chain
+            .slot_clock
+            .set_current_time(slot_start + spec.get_attestation_due::<E>(slot));
         if let Some(split) = &self.split
             && split.slot == slot
         {
