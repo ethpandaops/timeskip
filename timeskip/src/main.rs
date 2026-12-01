@@ -124,8 +124,9 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
                     );
                 }
             }
-            if slot == 0 {
-                bail!("--split-slot must be after genesis");
+            // The branches fork from a generated prefix block, so slot 1 at least must precede the split.
+            if slot < 2 {
+                bail!("--split-slot must be 2 or later, after at least one prefix block");
             }
             Some(Split {
                 slot: Slot::new(slot),

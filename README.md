@@ -69,8 +69,14 @@ Use a fresh, peerless EL on the same genesis and JWT. Gloas needs `engine_forkch
 | `--signing` | `summed` (default) or `harness`: 14x slower, same output |
 | `--fee-recipient`, `--graffiti` | set on every block |
 | `--no-json` | skip `.json` copies |
+| `--split-slot`, `--proposers`, `--attesters` | from that slot on, only these validators propose and attest; see [Splits](#splits) |
+| `--expect-prefix-finality` | fail unless the head stays finalized before the split |
 
 Logging follows `RUST_LOG`.
+
+## Splits
+
+For deep-reorg tests, run timeskip twice with identical flags except `--proposers`/`--attesters`, each against its own fresh EL. Before `--split-slot` both runs produce the same chain; from it on, each set builds its own branch. Slots whose proposer is outside the set stay empty, but their committees still attest. `summary.json` gains `split`: the last common block and EL block, the prefix checkpoints, and the branch's block count. Pass `--expect-prefix-finality` to the minority run.
 
 ## Output
 
