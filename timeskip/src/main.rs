@@ -18,10 +18,10 @@ use clap::Parser;
 use serde::Serialize;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use types::{EthSpec, Hash256, MainnetEthSpec, MinimalEthSpec};
+use types::{EthSpec, Hash256, MainnetEthSpec, MinimalEthSpec, Slot};
 
 use crate::cli::Cli;
-use crate::generator::{ChainTip, Generator, GeneratorConfig};
+use crate::generator::{ChainTip, Generator, GeneratorConfig, Split};
 use crate::timing::{EngineCalls, PhaseSummary};
 use crate::watermark::WatermarkSummary;
 
@@ -111,6 +111,32 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
         "Derived keys match the genesis validators"
     );
 
+    let split = match (cli.split_slot, &cli.proposers) {
+        (Some(slot), Some(proposers)) => {
+            let attesters = cli.attesters.as_ref().unwrap_or(proposers);
+            for ranges in [proposers, attesters] {
+                if let Some(&(_, last)) = ranges.0.iter().max_by_key(|(_, last)| *last)
+                    && last >= cli.validator_count
+                {
+                    bail!(
+                        "validator index {last} is out of range ({} validators)",
+                        cli.validator_count
+                    );
+                }
+            }
+            // The branches fork from a generated prefix block, so slot 1 at least must precede the split.
+            if slot < 2 {
+                bail!("--split-slot must be 2 or later, after at least one prefix block");
+            }
+            Some(Split {
+                slot: Slot::new(slot),
+                proposers: proposers.mask(cli.validator_count),
+                attesters: attesters.mask(cli.validator_count),
+            })
+        }
+        _ => None,
+    };
+
     let started = Instant::now();
     let mut generator = Generator::new(
         network.spec,
@@ -124,6 +150,7 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
             signing: cli.signing,
             output_dir: cli.output_dir.clone(),
             write_json: !cli.no_json,
+            split,
         },
     )?;
     startup_ms.insert("build_harness", millis(started));
@@ -197,6 +224,16 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
     output.write_json_file("attesters.json", generator.watermarks().slot_attesters())?;
     output.write_json_file("summary.json", &summary)?;
     print_report(&summary);
+    if cli.expect_prefix_finality
+        && let Some(split) = &summary.tip.split
+        && !split.finalized_in_prefix
+    {
+        bail!(
+            "the branch finalized past the prefix: finalized checkpoint {:?} is from slot {} or later",
+            summary.tip.finality_checkpoints.finalized,
+            split.split_slot
+        );
+    }
     Ok(())
 }
 
@@ -226,6 +263,21 @@ fn print_report(summary: &Summary) {
         tip.el_head.hash,
         tip.el_head.confirmed_by_engine
     );
+    if let Some(split) = &tip.split {
+        println!(
+            "split at slot {}: last common block slot {} {:?}, EL #{} {:?}; prefix finalized {} justified {}; {} branch blocks from slot {:?}; finalized in prefix: {}",
+            split.split_slot,
+            split.last_common_slot,
+            split.last_common_root,
+            split.last_common_el_block_number,
+            split.last_common_el_block_hash,
+            split.prefix_finalized.epoch,
+            split.prefix_justified.epoch,
+            split.branch_blocks,
+            split.branch_first_slot,
+            split.finalized_in_prefix
+        );
+    }
     match &tip.anchor {
         Some(anchor) => println!(
             "anchor slot {} root {:?} state {:?}; EL #{} {:?}",

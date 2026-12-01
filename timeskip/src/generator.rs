@@ -32,14 +32,14 @@ use types::{
 use crate::cli::{SigningMode, StopCondition};
 use crate::engine_export;
 use crate::output::{AnchorFiles, OutputWriter, ParentPayload};
-use crate::signing::{DutySigner, Harness, new_signer, sign_payload_attestations};
+use crate::signing::{DutySigner, Harness, Members, new_signer, sign_payload_attestations};
 use crate::timing::PhaseTimings;
 use crate::watermark::Watermarks;
 
 const EL_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 const EL_HEAD_POLL: Duration = Duration::from_millis(50);
-/// Epoch-start blocks kept for the checkpoint anchor; finality trails the wall clock by two epochs
-/// and generation may run several epochs past it.
+/// Checkpoint blocks (the latest block at or before each epoch start) kept for the anchor; finality
+/// trails the wall clock by two epochs and generation may run several epochs past it.
 const ANCHOR_CANDIDATES: usize = 8;
 
 pub struct GeneratorConfig {
@@ -50,6 +50,34 @@ pub struct GeneratorConfig {
     pub signing: SigningMode,
     pub output_dir: PathBuf,
     pub write_json: bool,
+    pub split: Option<Split>,
+}
+
+/// From `slot` on, only flagged validators propose and sign duties; the other slots stay empty.
+pub struct Split {
+    pub slot: Slot,
+    pub proposers: Vec<bool>,
+    pub attesters: Vec<bool>,
+}
+
+/// Where a split branch leaves the shared prefix, for comparing it with the other branch.
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitInfo {
+    pub split_slot: u64,
+    /// The prefix's last block, the parent of both branches.
+    pub last_common_slot: u64,
+    pub last_common_root: Hash256,
+    /// The last common EL block: the payload both branches' first blocks build on.
+    pub last_common_el_block_number: u64,
+    pub last_common_el_block_hash: ExecutionBlockHash,
+    /// Finalized and justified checkpoints in the prefix tip's state.
+    pub prefix_finalized: Checkpoint,
+    pub prefix_justified: Checkpoint,
+    /// Blocks generated from the split slot on.
+    pub branch_blocks: usize,
+    pub branch_first_slot: Option<u64>,
+    /// Whether the head's finalized checkpoint is still a prefix block.
+    pub finalized_in_prefix: bool,
 }
 
 /// Head, checkpoints and EL tip once generation stops.
@@ -63,6 +91,7 @@ pub struct ChainTip {
     pub el_head: ElHead,
     /// The finalized checkpoint block written under `anchor/`, if it was retained.
     pub anchor: Option<AnchorInfo>,
+    pub split: Option<SplitInfo>,
 }
 
 /// Epoch-aligned checkpoint a beacon node can start from instead of genesis.
@@ -108,7 +137,8 @@ struct Proposal<E: EthSpec> {
     parent_payload: Option<ParentPayload>,
 }
 
-/// An epoch-start block with its post-state, kept until finality passes it.
+/// A checkpoint block with its post-state, kept until finality passes it.
+#[derive(Clone)]
 struct AnchorCandidate<E: EthSpec> {
     block: Arc<SignedBeaconBlock<E>>,
     block_root: Hash256,
@@ -124,9 +154,17 @@ pub struct Generator<E: EthSpec> {
     watermarks: Watermarks,
     timings: PhaseTimings,
     graffiti: Graffiti,
+    /// The state at the last generated slot: the last block's post-state, advanced through empty slots.
     state: BeaconState<E>,
     state_root: Hash256,
+    /// The last generated block, the head.
+    last_block: Option<AnchorCandidate<E>>,
     anchor_candidates: VecDeque<AnchorCandidate<E>>,
+    /// The head state's finalized checkpoint block, kept however far finality trails the head.
+    finalized_block: Option<AnchorCandidate<E>>,
+    split: Option<Split>,
+    /// The prefix tip and its state's checkpoints, recorded at the split slot.
+    split_parent: Option<(Hash256, Checkpoint, Checkpoint)>,
     _executor_exit: async_channel::Sender<()>,
 }
 
@@ -179,7 +217,11 @@ impl<E: EthSpec> Generator<E> {
             graffiti: config.graffiti,
             state,
             state_root,
+            last_block: None,
             anchor_candidates: VecDeque::with_capacity(ANCHOR_CANDIDATES),
+            finalized_block: None,
+            split: config.split,
+            split_parent: None,
             _executor_exit: executor_exit,
         })
     }
@@ -238,7 +280,7 @@ impl<E: EthSpec> Generator<E> {
             .epoch
     }
 
-    /// Produces and imports a block for every slot until `stop` is met.
+    /// Produces and imports a block for every slot (every participating proposer's slot after a split) until `stop` is met.
     pub async fn run(&mut self, stop: StopCondition) -> Result<()> {
         let slots_per_epoch = E::slots_per_epoch();
         let started = Instant::now();
@@ -287,42 +329,72 @@ impl<E: EthSpec> Generator<E> {
         Ok(())
     }
 
-    /// Attests to and sync-signs the head just before the next block, so the final head's duties stay unsigned.
-    fn sign_head_duties(&mut self) -> Result<()> {
+    fn proposes(&self, slot: Slot, proposer_index: usize) -> bool {
+        match &self.split {
+            Some(split) if slot >= split.slot => split
+                .proposers
+                .get(proposer_index)
+                .copied()
+                .unwrap_or(false),
+            _ => true,
+        }
+    }
+
+    /// Attests to and sync-signs the head at the last generated slot, block or not, just before the next
+    /// slot, so the final slot's duties stay unsigned. The PTC only votes on a block from that slot.
+    fn sign_slot_duties(&mut self) -> Result<()> {
         let head_root = self.harness.head_block_root();
+        let slot = self.state.slot();
         self.state
             .build_caches(&self.harness.spec)
-            .map_err(|e| anyhow!("building caches at slot {}: {e:?}", self.state.slot()))?;
+            .map_err(|e| anyhow!("building caches at slot {slot}: {e:?}"))?;
+        let members = match &self.split {
+            Some(split) if slot >= split.slot => Members::Only(&split.attesters),
+            _ => Members::All,
+        };
 
         let started = Instant::now();
-        let votes = self
-            .signer
-            .attest(&self.harness, &self.state, self.state_root, head_root)?;
+        let votes = self.signer.attest(
+            &self.harness,
+            &self.state,
+            self.state_root,
+            head_root,
+            members,
+        )?;
         self.timings.record("attest", started.elapsed());
-        self.watermarks
-            .record_slot_attestations(self.state.slot(), &votes);
+        self.watermarks.record_slot_attestations(slot, &votes);
 
-        if self.state.fork_name_unchecked().gloas_enabled() {
+        let head_slot = self.state.latest_block_header().slot;
+        if self.state.fork_name_unchecked().gloas_enabled() && head_slot == slot {
             let started = Instant::now();
-            sign_payload_attestations(&self.harness, &self.state, head_root)?;
+            sign_payload_attestations(&self.harness, &self.state, head_root, members)?;
             self.timings.record("ptc", started.elapsed());
         }
 
         let started = Instant::now();
-        let sync_participants = self
-            .signer
-            .sign_sync(&self.harness, &self.state, head_root)?;
+        let sync_participants =
+            self.signer
+                .sign_sync(&self.harness, &self.state, head_root, members)?;
         self.timings.record("sync", started.elapsed());
-        if sync_participants == 0 {
-            warn!(slot = %self.state.slot(), "No sync committee contributions for this block");
+        if sync_participants == 0 && matches!(members, Members::All) {
+            warn!(%slot, "No sync committee contributions for this block");
         }
         Ok(())
     }
 
     async fn step(&mut self, slot: Slot) -> Result<()> {
         let spec = self.harness.spec.clone();
-        self.sign_head_duties()?;
+        self.sign_slot_duties()?;
         self.harness.set_current_slot(slot);
+        if let Some(split) = &self.split
+            && split.slot == slot
+        {
+            self.split_parent = Some((
+                self.harness.head_block_root(),
+                self.state.finalized_checkpoint(),
+                self.state.current_justified_checkpoint(),
+            ));
+        }
 
         let started = Instant::now();
         let mut pre_state = self.state.clone();
@@ -334,7 +406,21 @@ impl<E: EthSpec> Generator<E> {
         let proposer_index = pre_state
             .get_beacon_proposer_index(slot, &spec)
             .map_err(|e| anyhow!("proposer at slot {slot}: {e:?}"))?;
-        if pre_state.current_epoch() > self.state.current_epoch() {
+        if !self.proposes(slot, proposer_index) {
+            // An empty slot: the duty clock still advances, and its committee attests to the last block.
+            self.state_root = pre_state
+                .update_tree_hash_cache()
+                .map_err(|e| anyhow!("hashing the state at empty slot {slot}: {e:?}"))?;
+            self.state = pre_state;
+            self.timings.record("advance", started.elapsed());
+            self.track_checkpoint_blocks(slot);
+            return Ok(());
+        }
+        // Only from a block's post-state: after empty slots, the import has to advance the parent state itself
+        // so the store keeps a summary for every skipped slot's state (pruning fails on a gap).
+        if pre_state.current_epoch() > self.state.current_epoch()
+            && self.state.latest_block_header().slot == self.state.slot()
+        {
             self.cache_advanced_state(&mut pre_state)?;
         }
         self.timings.record("advance", started.elapsed());
@@ -383,21 +469,44 @@ impl<E: EthSpec> Generator<E> {
         )?;
         self.timings.record("write", started.elapsed());
 
-        if slot % E::slots_per_epoch() == 0 {
+        self.last_block = Some(AnchorCandidate {
+            block: proposal.block.clone(),
+            block_root: proposal.block_root,
+            state: proposal.post_state.clone(),
+            envelope: proposal.envelope.clone(),
+        });
+        self.state_root = block.state_root();
+        self.state = proposal.post_state;
+        self.track_checkpoint_blocks(slot);
+        Ok(())
+    }
+
+    /// Keeps the latest block at or before each epoch start, and the head state's finalized checkpoint block.
+    fn track_checkpoint_blocks(&mut self, slot: Slot) {
+        if slot % E::slots_per_epoch() == 0
+            && let Some(last) = &self.last_block
+            && self
+                .anchor_candidates
+                .back()
+                .is_none_or(|back| back.block_root != last.block_root)
+        {
             if self.anchor_candidates.len() == ANCHOR_CANDIDATES {
                 self.anchor_candidates.pop_front();
             }
-            self.anchor_candidates.push_back(AnchorCandidate {
-                block: proposal.block.clone(),
-                block_root: proposal.block_root,
-                state: proposal.post_state.clone(),
-                envelope: proposal.envelope.clone(),
-            });
+            self.anchor_candidates.push_back(last.clone());
         }
-
-        self.state_root = block.state_root();
-        self.state = proposal.post_state;
-        Ok(())
+        let finalized = self.state.finalized_checkpoint().root;
+        if self
+            .finalized_block
+            .as_ref()
+            .is_none_or(|block| block.block_root != finalized)
+            && let Some(candidate) = self
+                .anchor_candidates
+                .iter()
+                .find(|candidate| candidate.block_root == finalized)
+        {
+            self.finalized_block = Some(candidate.clone());
+        }
     }
 
     /// Caches the epoch-advanced pre-state, so block import reuses it instead of redoing the epoch transition twice.
@@ -436,6 +545,7 @@ impl<E: EthSpec> Generator<E> {
         let Some(candidate) = self
             .anchor_candidates
             .iter()
+            .chain(&self.finalized_block)
             .find(|candidate| candidate.block_root == finalized.root)
         else {
             warn!(epoch = %finalized.epoch, root = ?finalized.root, "Finalized block not retained, no anchor written");
@@ -791,6 +901,7 @@ impl<E: EthSpec> Generator<E> {
 
         let anchor =
             self.write_anchor(self.anchor_checkpoint(head_state.finalized_checkpoint()))?;
+        let split = self.split_info(head_state.finalized_checkpoint())?;
         let confirmed_by_engine = self.wait_for_el_head(hash).await;
         if !confirmed_by_engine {
             warn!(
@@ -820,7 +931,58 @@ impl<E: EthSpec> Generator<E> {
                 confirmed_by_engine,
             },
             anchor,
+            split,
         })
+    }
+
+    /// The prefix tip's block and checkpoints, and how far the branch got from it.
+    fn split_info(&self, finalized: Checkpoint) -> Result<Option<SplitInfo>> {
+        let Some(split) = &self.split else {
+            return Ok(None);
+        };
+        let (root, prefix_finalized, prefix_justified) = self
+            .split_parent
+            .context("generation stopped before the split slot")?;
+        let manifest = self.output.manifest();
+        let parent = manifest
+            .iter()
+            .find(|entry| entry.root == root)
+            .context("the prefix tip is not in the manifest")?;
+        let branch: Vec<_> = manifest
+            .iter()
+            .filter(|entry| entry.slot >= split.slot.as_u64())
+            .collect();
+        let finalized_root = if finalized.root.is_zero() {
+            self.genesis_block_root()
+        } else {
+            finalized.root
+        };
+        let finalized_slot = self
+            .harness
+            .chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .get_block(&finalized_root)
+            .map(|block| block.slot)
+            .or_else(|| {
+                manifest
+                    .iter()
+                    .find(|entry| entry.root == finalized_root)
+                    .map(|entry| Slot::new(entry.slot))
+            })
+            .with_context(|| format!("finalized block {finalized_root:?} is unknown"))?;
+        Ok(Some(SplitInfo {
+            split_slot: split.slot.as_u64(),
+            last_common_slot: parent.slot,
+            last_common_root: root,
+            last_common_el_block_number: parent.el_block_number,
+            last_common_el_block_hash: parent.el_block_hash,
+            prefix_finalized,
+            prefix_justified,
+            branch_blocks: branch.len(),
+            branch_first_slot: branch.first().map(|entry| entry.slot),
+            finalized_in_prefix: finalized_slot < split.slot,
+        }))
     }
 
     /// Checkpoint EL hash for forkchoice updates (the bid's parent from Gloas on); zero is genesis.
