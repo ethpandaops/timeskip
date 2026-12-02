@@ -219,6 +219,15 @@ pub fn choose_handover_slot(
     Ok(slot)
 }
 
+/// What a post is confirmed as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirm {
+    Block,
+    Envelope,
+    /// The checkpoint anchor's envelope, posted after checkpoint sync.
+    AnchorEnvelope,
+}
+
 struct Node {
     name: String,
     url: String,
@@ -380,8 +389,9 @@ impl Beacon {
         .0 == 200
     }
 
-    async fn envelope_imported(&self, node: &Node, block: &Block) -> bool {
-        if node.el_confirm {
+    async fn envelope_imported(&self, node: &Node, block: &Block, anchor: bool) -> bool {
+        // The ELs already hold the anchor's payload from feed-engine, so only the node itself can confirm it.
+        if node.el_confirm && !anchor {
             // The head may already be past this payload when later blocks arrive by gossip.
             let Some((number, hash)) = self.el_head(node, "latest").await else {
                 return false;
@@ -411,11 +421,11 @@ impl Beacon {
         .0 == 200
     }
 
-    async fn confirmed(&self, node: &Node, block: &Block, envelope: bool) -> bool {
-        if envelope {
-            self.envelope_imported(node, block).await
-        } else {
-            self.block_imported(node, block).await
+    async fn confirmed(&self, node: &Node, block: &Block, what: Confirm) -> bool {
+        match what {
+            Confirm::Block => self.block_imported(node, block).await,
+            Confirm::Envelope => self.envelope_imported(node, block, false).await,
+            Confirm::AnchorEnvelope => self.envelope_imported(node, block, true).await,
         }
     }
 
@@ -423,12 +433,12 @@ impl Beacon {
         &self,
         node: &Node,
         block: &Block,
-        envelope: bool,
+        what: Confirm,
         timeout: Duration,
     ) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if self.confirmed(node, block, envelope).await {
+            if self.confirmed(node, block, what).await {
                 return true;
             }
             tokio::time::sleep(POLL).await;
@@ -554,7 +564,8 @@ async fn burst_item(
     item: &Item,
 ) -> Result<bool> {
     let block = &item.block;
-    let resend = |envelope: bool, resends: usize, timeout: Duration| async move {
+    let resend = |what: Confirm, resends: usize, timeout: Duration| async move {
+        let envelope = what != Confirm::Block;
         let body = request_body(client, block, envelope).await?;
         for _ in 0..=resends {
             let code = beacon
@@ -566,14 +577,14 @@ async fn burst_item(
                 }
                 return Ok::<_, anyhow::Error>(Some(false));
             }
-            if beacon.wait_confirmed(node, block, envelope, timeout).await {
+            if beacon.wait_confirmed(node, block, what, timeout).await {
                 return Ok(Some(true));
             }
         }
         Ok(None)
     };
     if !item.envelope_only {
-        match resend(false, RESENDS, CONFIRM_TIMEOUT).await? {
+        match resend(Confirm::Block, RESENDS, CONFIRM_TIMEOUT).await? {
             Some(true) => {}
             Some(false) => return Ok(false),
             None => {
@@ -589,7 +600,7 @@ async fn burst_item(
     }
     if item.envelope_only {
         // A node that checkpoint-synced from the state alone has no anchor block to attach it to.
-        if resend(true, 0, Duration::from_secs(3)).await? != Some(true)
+        if resend(Confirm::AnchorEnvelope, 0, Duration::from_secs(3)).await? != Some(true)
             && let Ok(mut stats) = node.stats.lock()
         {
             stats.anchor_envelope_rejected = true;
@@ -597,7 +608,7 @@ async fn burst_item(
         return Ok(true);
     }
     let started = Instant::now();
-    let result = resend(true, RESENDS, CONFIRM_TIMEOUT).await?;
+    let result = resend(Confirm::Envelope, RESENDS, CONFIRM_TIMEOUT).await?;
     if let Ok(mut stats) = node.stats.lock() {
         stats.envelopes += 1;
         stats.envelope_s += started.elapsed().as_secs_f64();
@@ -797,9 +808,14 @@ async fn post_until_confirmed(
     envelope: bool,
 ) -> Result<bool> {
     let body = request_body(client, block, envelope).await?;
+    let what = if envelope {
+        Confirm::Envelope
+    } else {
+        Confirm::Block
+    };
     let deadline = Instant::now() + NODE_DOWN_TIMEOUT;
     while Instant::now() < deadline {
-        if beacon.confirmed(node, block, envelope).await {
+        if beacon.confirmed(node, block, what).await {
             return Ok(true);
         }
         let code = beacon
@@ -810,7 +826,7 @@ async fn post_until_confirmed(
         } else {
             CONFIRM_TIMEOUT
         };
-        if beacon.wait_confirmed(node, block, envelope, wait).await {
+        if beacon.wait_confirmed(node, block, what, wait).await {
             return Ok(true);
         }
     }
