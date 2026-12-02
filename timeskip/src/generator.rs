@@ -194,6 +194,9 @@ impl<E: EthSpec> Generator<E> {
                 secret_file: Some(config.jwt_secret.clone()),
                 suggested_fee_recipient: Some(config.fee_recipient),
                 default_datadir: config.output_dir.clone(),
+                // Nothing waits on wall-clock slots here, and one slow loaded payload (a builder pausing to persist)
+                // must not end a run hours in: 10 x Lighthouse's engine timeouts (getPayload 2 s -> 20 s).
+                execution_timeout_multiplier: Some(10),
                 ..Default::default()
             },
             executor,
