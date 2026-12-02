@@ -38,9 +38,9 @@ use crate::watermark::Watermarks;
 
 const EL_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
 const EL_HEAD_POLL: Duration = Duration::from_millis(50);
-/// Checkpoint blocks (the latest block at or before each epoch start) kept for the anchor; finality
-/// trails the wall clock by two epochs and generation may run several epochs past it.
-const ANCHOR_CANDIDATES: usize = 8;
+/// Checkpoint blocks (the latest block at or before each epoch start) kept for the anchor beyond the
+/// epochs generation runs past the wall clock: finality trails the wall clock by two epochs.
+const ANCHOR_CANDIDATE_MARGIN: usize = 8;
 
 pub struct GeneratorConfig {
     pub engine_url: String,
@@ -51,6 +51,10 @@ pub struct GeneratorConfig {
     pub output_dir: PathBuf,
     pub write_json: bool,
     pub split: Option<Split>,
+    /// Slots generation may run past the wall clock; the anchor is chosen behind the wall clock.
+    pub ahead_slots: u64,
+    /// Per-slot attester records kept for watermarks at earlier cutoffs.
+    pub attester_history: usize,
 }
 
 /// From `slot` on, only flagged validators propose and sign duties; the other slots stay empty.
@@ -160,11 +164,14 @@ pub struct Generator<E: EthSpec> {
     /// The last generated block, the head.
     last_block: Option<AnchorCandidate<E>>,
     anchor_candidates: VecDeque<AnchorCandidate<E>>,
+    max_anchor_candidates: usize,
     /// The head state's finalized checkpoint block, kept however far finality trails the head.
     finalized_block: Option<AnchorCandidate<E>>,
     split: Option<Split>,
     /// The prefix tip and its state's checkpoints, recorded at the split slot.
     split_parent: Option<(Hash256, Checkpoint, Checkpoint)>,
+    /// Transactions put into the builder's pool before each block, from a configured slot on.
+    pub load: Option<crate::load::Load>,
     _executor_exit: async_channel::Sender<()>,
 }
 
@@ -195,6 +202,8 @@ impl<E: EthSpec> Generator<E> {
 
         let signer = new_signer::<E>(config.signing, &keypairs)?;
         let validator_count = keypairs.len();
+        let max_anchor_candidates = ANCHOR_CANDIDATE_MARGIN
+            + usize::try_from(config.ahead_slots.div_ceil(E::slots_per_epoch()))?;
         let mut state = genesis_state.clone();
         let state_root = state
             .canonical_root()
@@ -212,16 +221,18 @@ impl<E: EthSpec> Generator<E> {
             harness,
             signer,
             output: OutputWriter::create(&config.output_dir, config.write_json)?,
-            watermarks: Watermarks::new(validator_count),
+            watermarks: Watermarks::new(validator_count, config.attester_history),
             timings: PhaseTimings::default(),
             graffiti: config.graffiti,
             state,
             state_root,
             last_block: None,
-            anchor_candidates: VecDeque::with_capacity(ANCHOR_CANDIDATES),
+            anchor_candidates: VecDeque::with_capacity(max_anchor_candidates),
+            max_anchor_candidates,
             finalized_block: None,
             split: config.split,
             split_parent: None,
+            load: None,
             _executor_exit: executor_exit,
         })
     }
@@ -307,13 +318,19 @@ impl<E: EthSpec> Generator<E> {
             }
 
             let slot_started = Instant::now();
+            if let Some(load) = self.load.as_mut() {
+                load.before_slot(slot).await?;
+                self.timings.record("load", slot_started.elapsed());
+            }
             self.step(slot).await?;
             self.timings.record("slot_total", slot_started.elapsed());
 
             if slot % slots_per_epoch == 0 {
                 let head_state = &self.harness.chain.head_snapshot().beacon_state;
-                self.output
-                    .write_progress(slot.as_u64(), head_state.finalized_checkpoint())?;
+                // Never past the checkpoint finish() can write as the anchor, which stays behind the wall clock:
+                // a follower feeding ELs up to this checkpoint must not pass the final anchor.
+                let finalized = self.anchor_checkpoint(head_state.finalized_checkpoint());
+                self.output.write_progress(slot.as_u64(), finalized)?;
                 info!(
                     %slot,
                     head = ?self.harness.head_block_root(),
@@ -505,7 +522,7 @@ impl<E: EthSpec> Generator<E> {
                 .back()
                 .is_none_or(|back| back.block_root != last.block_root)
         {
-            if self.anchor_candidates.len() == ANCHOR_CANDIDATES {
+            if self.anchor_candidates.len() == self.max_anchor_candidates {
                 self.anchor_candidates.pop_front();
             }
             self.anchor_candidates.push_back(last.clone());

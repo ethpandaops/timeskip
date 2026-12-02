@@ -6,14 +6,16 @@ use types::{Epoch, Hash256, Slot};
 use crate::signing::Vote;
 
 const INTERCHANGE_FORMAT_VERSION: u64 = 5;
-/// Per-slot attester records kept for handover watermarks; the handover lands within a few epochs of the tip.
-const SLOT_ATTESTER_HISTORY: usize = 256;
+/// Default per-slot attester records kept for handover watermarks; the handover lands within a few epochs of the
+/// tip, or as far before it as generation runs ahead of the wall clock.
+pub const SLOT_ATTESTER_HISTORY: usize = 256;
 
 /// The latest block and attestation each validator signed while generating the chain.
 pub struct Watermarks {
     blocks: Vec<Option<Slot>>,
     attestations: Vec<Option<AttestationMark>>,
     slot_attesters: Vec<SlotAttesters>,
+    history: usize,
 }
 
 /// Every validator that attested at one slot, so the watermark can be rebuilt for any handover slot.
@@ -44,11 +46,12 @@ pub struct WatermarkSummary {
 }
 
 impl Watermarks {
-    pub fn new(validator_count: usize) -> Self {
+    pub fn new(validator_count: usize, history: usize) -> Self {
         Self {
             blocks: vec![None; validator_count],
             attestations: vec![None; validator_count],
             slot_attesters: Vec::new(),
+            history,
         }
     }
 
@@ -60,9 +63,9 @@ impl Watermarks {
         let Some(first) = votes.first() else {
             return;
         };
-        if self.slot_attesters.len() >= 2 * SLOT_ATTESTER_HISTORY {
+        if self.slot_attesters.len() >= 2 * self.history {
             self.slot_attesters
-                .drain(..self.slot_attesters.len() - SLOT_ATTESTER_HISTORY);
+                .drain(..self.slot_attesters.len() - self.history);
         }
         self.slot_attesters.push(SlotAttesters {
             slot,
@@ -72,12 +75,9 @@ impl Watermarks {
         });
     }
 
-    /// The last `SLOT_ATTESTER_HISTORY` per-slot attester records.
+    /// The last `history` per-slot attester records.
     pub fn slot_attesters(&self) -> &[SlotAttesters] {
-        let skip = self
-            .slot_attesters
-            .len()
-            .saturating_sub(SLOT_ATTESTER_HISTORY);
+        let skip = self.slot_attesters.len().saturating_sub(self.history);
         &self.slot_attesters[skip..]
     }
 
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn interchange_has_one_record_per_key_with_latest_marks() {
         let pubkeys = vec![PublicKeyBytes::empty(); 3];
-        let mut watermarks = Watermarks::new(3);
+        let mut watermarks = Watermarks::new(3, SLOT_ATTESTER_HISTORY);
         watermarks.record_block(0, Slot::new(5));
         watermarks.record_block(0, Slot::new(3));
         watermarks.record_attestation(0, Epoch::new(1), Epoch::new(2));
@@ -198,7 +198,7 @@ mod tests {
             source: Epoch::new(source),
             target: Epoch::new(target),
         };
-        let mut watermarks = Watermarks::new(4);
+        let mut watermarks = Watermarks::new(4, SLOT_ATTESTER_HISTORY);
         watermarks.record_slot_attestations(Slot::new(31), &[vote(0, 0, 0), vote(2, 0, 0)]);
         watermarks.record_slot_attestations(Slot::new(32), &[vote(1, 0, 1)]);
         watermarks.record_slot_attestations(Slot::new(33), &[]);
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn slot_attesters_keep_only_the_recent_window() {
-        let mut watermarks = Watermarks::new(1);
+        let mut watermarks = Watermarks::new(1, SLOT_ATTESTER_HISTORY);
         for slot in 0..1000u64 {
             let vote = Vote {
                 validator_index: 0,

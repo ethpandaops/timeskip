@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -32,17 +34,19 @@ const FORKS: [&str; 9] = [
 /// `anchor/` as the generator writes it.
 pub struct AnchorFiles {
     anchor: Value,
-    block_ssz: Vec<u8>,
+    block_ssz: Bytes,
     block_json: Value,
-    state_ssz: Vec<u8>,
-    pub envelope_ssz: Option<Vec<u8>>,
+    state_ssz: Bytes,
+    pub envelope_ssz: Option<Bytes>,
     envelope_json: Option<Value>,
 }
 
 impl AnchorFiles {
     pub fn load(dir: &Path) -> Result<Self> {
         let read = |name: &str| {
-            std::fs::read(dir.join(name)).with_context(|| format!("reading anchor/{name}"))
+            std::fs::read(dir.join(name))
+                .map(Bytes::from)
+                .with_context(|| format!("reading anchor/{name}"))
         };
         let parse = |name: &str| -> Result<Value> {
             serde_json::from_slice(&read(name)?).with_context(|| format!("parsing anchor/{name}"))
@@ -87,13 +91,23 @@ impl AnchorFiles {
 
 /// The testnet dir's genesis state and config, for genesis and spec requests.
 pub struct NetworkFiles {
-    genesis_ssz: Vec<u8>,
+    genesis_ssz: Bytes,
     config: Vec<(String, String)>,
 }
 
 impl NetworkFiles {
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            genesis_ssz: Bytes::new(),
+            config: vec![],
+        }
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
-        let genesis_ssz = std::fs::read(dir.join("genesis.ssz")).context("reading genesis.ssz")?;
+        let genesis_ssz = std::fs::read(dir.join("genesis.ssz"))
+            .context("reading genesis.ssz")?
+            .into();
         let text =
             std::fs::read_to_string(dir.join("config.yaml")).context("reading config.yaml")?;
         Ok(Self {
@@ -175,7 +189,7 @@ fn wants_ssz(headers: &HeaderMap) -> bool {
     accept.contains("octet-stream") && !accept.starts_with("application/json")
 }
 
-fn ssz(bytes: &[u8], version: &str) -> Response {
+fn ssz(bytes: &Bytes, version: &str) -> Response {
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -184,7 +198,7 @@ fn ssz(bytes: &[u8], version: &str) -> Response {
                 version.to_string(),
             ),
         ],
-        bytes.to_vec(),
+        Body::from(bytes.clone()),
     )
         .into_response()
 }
@@ -205,7 +219,7 @@ fn finalized_meta(data: Value) -> Value {
 }
 
 /// An SSZ or JSON object; the JSON form is `{version, data}` with the finality flags.
-fn object(headers: &HeaderMap, ssz_bytes: &[u8], doc: Option<&Value>, version: &str) -> Response {
+fn object(headers: &HeaderMap, ssz_bytes: &Bytes, doc: Option<&Value>, version: &str) -> Response {
     match doc {
         Some(doc) if !wants_ssz(headers) => json_with_version(
             json!({

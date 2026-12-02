@@ -9,26 +9,29 @@ use types::{Epoch, Slot};
 
 use crate::run_files::{Block, SlotAttesters};
 
-/// How far before the generated tip a cutoff may lie: the per-slot attester records the generator keeps
-/// cover about this much (`watermark::SLOT_ATTESTER_HISTORY`).
-pub const MAX_CUTOFF_DEPTH: u64 = 256;
-
 /// The watermark for a handover after the generated history was published through `through_slot`: each
 /// key's last generated block at or before it, and its last attestation from a slot before it.
 ///
-/// `tip` is the run's own interchange at its last slot. A key with no attestation in the retained records
-/// before the cutoff keeps its tip attestation: it is never lower than the true one, so it is safe, and at
-/// worst the key skips attestations until that target epoch passes.
+/// `tip` is the run's own interchange at its last slot. `truncated_from` is the slot of the oldest per-slot
+/// attester record when older ones were dropped. A cutoff needs at least one epoch of retained records before
+/// it. A key with no attestation in the retained records before the cutoff keeps its tip attestation: it is
+/// never lower than the true one, so it is safe, and at worst the key skips attestations until that target
+/// epoch passes.
 pub fn through_slot(
     tip: &Interchange,
     last_slot: u64,
     manifest: &[Block],
     attesters: &[SlotAttesters],
     through_slot: u64,
+    truncated_from: Option<u64>,
+    slots_per_epoch: u64,
 ) -> Result<Interchange> {
-    if through_slot.saturating_add(MAX_CUTOFF_DEPTH) < last_slot {
+    if let Some(first) = truncated_from
+        && through_slot < first + slots_per_epoch
+        && through_slot < last_slot
+    {
         bail!(
-            "cutoff slot {through_slot} is more than {MAX_CUTOFF_DEPTH} slots before the generated tip (slot {last_slot}); the generator keeps attester records for the last {MAX_CUTOFF_DEPTH} slots only"
+            "cutoff slot {through_slot} is too early: attester records are kept from slot {first} only, and a cutoff needs one epoch of them before it (raise attester_history)"
         );
     }
     if through_slot >= last_slot {
@@ -239,7 +242,7 @@ mod tests {
             record(10, 1, 2, &[1]),
             record(11, 1, 3, &[0, 1]),
         ];
-        let at = through_slot(&tip, 12, &manifest, &attesters, 10).expect("within range");
+        let at = through_slot(&tip, 12, &manifest, &attesters, 10, None, 8).expect("within range");
         assert_eq!(
             at.data,
             vec![
@@ -257,18 +260,23 @@ mod tests {
         let manifest = vec![block(12, 0)];
         let attesters = vec![record(11, 1, 2, &[0])];
         for cutoff in [12, 40] {
-            let at = through_slot(&tip, 12, &manifest, &attesters, cutoff).expect("tip");
+            let at =
+                through_slot(&tip, 12, &manifest, &attesters, cutoff, Some(11), 8).expect("tip");
             assert_eq!(at, tip);
         }
     }
 
     #[test]
-    fn cutoff_more_than_the_kept_history_before_the_tip_is_rejected() {
+    fn cutoff_needs_an_epoch_of_kept_attester_records_before_it() {
         let tip = interchange(1, vec![key(0, Some(1000), Some((30, 31)))]);
         let manifest = vec![block(1000, 0)];
-        assert!(through_slot(&tip, 1000, &manifest, &[], 1000 - MAX_CUTOFF_DEPTH).is_ok());
-        let error = through_slot(&tip, 1000, &manifest, &[], 1000 - MAX_CUTOFF_DEPTH - 1)
-            .expect_err("too deep");
-        assert!(error.to_string().contains("more than 256 slots"), "{error}");
+        let records = vec![record(900, 29, 30, &[0])];
+        // Records start at slot 900; with 32-slot epochs the earliest cutoff is 932.
+        assert!(through_slot(&tip, 1000, &manifest, &records, 932, Some(900), 32).is_ok());
+        let error = through_slot(&tip, 1000, &manifest, &records, 931, Some(900), 32)
+            .expect_err("too early");
+        assert!(error.to_string().contains("too early"), "{error}");
+        // Nothing was dropped: any cutoff works, however far back.
+        assert!(through_slot(&tip, 1000, &manifest, &records, 10, None, 32).is_ok());
     }
 }

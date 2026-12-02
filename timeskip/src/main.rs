@@ -5,6 +5,7 @@ mod feed;
 mod generator;
 mod interchange;
 mod keys;
+mod load;
 mod network;
 mod output;
 mod replay;
@@ -46,6 +47,8 @@ struct Summary {
     #[serde(flatten)]
     tip: ChainTip,
     wall_clock_slot_at_end: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    load: Option<load::LoadSummary>,
     watermarks: WatermarkSummary,
     timings: Timings,
 }
@@ -72,14 +75,32 @@ async fn main() -> ExitCode {
     let tool = std::env::args()
         .nth(1)
         .is_some_and(|first| TOOLS.contains(&first.as_str()));
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("timeskip=info,warn")),
-        )
-        .with_target(false)
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("timeskip=info,warn"));
+    if tool {
+        // The tools print their results on stdout; logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(std::io::stderr().is_terminal())
+            .with_writer(std::io::stderr)
+            .init();
+        // As a container's PID 1, nothing ends the process on SIGTERM unless it says so.
+        tokio::spawn(async {
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                term.recv().await;
+                std::process::exit(143);
+            }
+        });
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(std::io::stdout().is_terminal())
+            .init();
+    }
 
     let result = if tool {
         run_tool(Tools::parse().command).await
@@ -190,9 +211,28 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
             output_dir: cli.output_dir.clone(),
             write_json: !cli.no_json,
             split,
+            ahead_slots: cli.ahead_slots,
+            attester_history: cli.attester_history,
         },
     )?;
     startup_ms.insert("build_harness", millis(started));
+    if cli.load_gas_per_block > 0
+        && let Some(rpc_url) = &cli.load_rpc_url
+    {
+        generator.load = Some(
+            load::Load::new(
+                load::LoadConfig {
+                    rpc_url: rpc_url.clone(),
+                    from_slot: Slot::new(cli.load_from_slot.or(cli.split_slot).unwrap_or(1)),
+                    gas_per_block: cli.load_gas_per_block,
+                    tx_gas: cli.load_tx_gas,
+                    senders: cli.load_senders,
+                },
+                &cli.mnemonic,
+            )
+            .await?,
+        );
+    }
     info!(
         genesis_time = generator.genesis_time(),
         genesis_block_root = ?generator.genesis_block_root(),
@@ -245,6 +285,7 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
         missed_slots,
         tip,
         wall_clock_slot_at_end: generator.wall_clock_slot().ok().map(|slot| slot.as_u64()),
+        load: generator.load.as_ref().map(|load| load.summary().clone()),
         watermarks: generator.watermarks().summary(),
         timings: Timings {
             startup_ms,

@@ -19,7 +19,7 @@ use sensitive_url::SensitiveUrl;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::client::{SlotFile, WorkerClient};
 use crate::worker::State;
@@ -60,6 +60,8 @@ struct Target {
     last: Option<u64>,
     /// Block slots from the manifest, once the run is ready.
     blocks: Option<Arc<Vec<u64>>>,
+    /// The anchor's payload hash, where every EL must end.
+    anchor_hash: Option<String>,
     failed: Option<String>,
 }
 
@@ -166,6 +168,9 @@ async fn feed_el_inner(
             None => (next..=limit).collect(),
         };
         for slot in slots {
+            if let Some(reason) = &target.borrow().failed {
+                bail!("stopped: {reason}");
+            }
             let bytes = loop {
                 match client.slot_file("payloads", slot).await? {
                     SlotFile::Found(bytes) => break Some(bytes),
@@ -212,6 +217,17 @@ async fn feed_el_inner(
         engine.fed.store(next - 1, Ordering::Relaxed);
     }
     let (hash, fcu) = head.ok_or_else(|| anyhow!("{}: nothing to feed", engine.name))?;
+    let anchor_hash = target.borrow().anchor_hash.clone();
+    if anchor_hash
+        .as_deref()
+        .is_some_and(|anchor| !anchor.eq_ignore_ascii_case(&hash))
+    {
+        bail!(
+            "{}: the last payload fed is {hash}, not the anchor's {}",
+            engine.name,
+            anchor_hash.unwrap_or_default()
+        );
+    }
     let result = engine.call(fcu, forkchoice(&hash)).await?;
     let status = result["payloadStatus"]["status"]
         .as_str()
@@ -310,6 +326,7 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
                     t.limit = anchor.slot;
                     t.last = Some(anchor.slot);
                     t.blocks = Some(Arc::new(blocks));
+                    t.anchor_hash = Some(format!("{:?}", anchor.el_block_hash));
                 });
             }
             State::Ready => {}
@@ -323,8 +340,11 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
                 .min()
                 .unwrap_or(0);
             if keep_from > pruned {
-                client.prune(keep_from).await?;
-                pruned = keep_from;
+                // A failed prune is retried on the next poll; it only costs disk.
+                match client.prune(keep_from).await {
+                    Ok(()) => pruned = keep_from,
+                    Err(e) => warn!("prune before slot {keep_from} failed: {e:#}"),
+                }
             }
         }
         tokio::time::sleep(POLL).await;
@@ -344,7 +364,9 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
         && reports.iter().all(|r| r.error.is_none())
     {
         // The beacon nodes start from the anchor, so nothing before it is read again.
-        client.prune(anchor_slot).await?;
+        if let Err(e) = client.prune(anchor_slot).await {
+            warn!("prune before the anchor slot {anchor_slot} failed: {e:#}");
+        }
     }
     let report = json!({
         "seconds": started.elapsed().as_secs_f64(),
@@ -357,18 +379,14 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
             .with_context(|| format!("writing {}", path.display()))?;
     }
     for r in &reports {
-        println!("ff-feed {}: {}", r.el, serde_json::to_string(r)?);
+        info!(el = %r.el, report = %serde_json::to_string(r)?, "EL");
     }
+    println!("{report}");
     if let Some(reason) = failure {
-        bail!("ff-feed: {reason}");
+        bail!("{reason}");
     }
     if let Some(r) = reports.iter().find(|r| r.error.is_some()) {
-        bail!("ff-feed: {}", r.error.clone().unwrap_or_default());
+        bail!("{}", r.error.clone().unwrap_or_default());
     }
-    println!(
-        "ff-feed: every EL is at the anchor payload (slot {}); {:.1}s after the run was ready",
-        anchor_slot.unwrap_or_default(),
-        ready_at.map_or(0.0, |at| at.elapsed().as_secs_f64())
-    );
     Ok(())
 }

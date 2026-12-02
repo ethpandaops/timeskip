@@ -93,19 +93,12 @@ pub struct ReplayBeaconArgs {
     #[arg(long, default_value_t = 6)]
     pub vc_lead_seconds: u64,
 
-    /// Slot time: choose the handover slot only once this file exists.
+    /// Slot time: write the handover here as JSON, replaced atomically: `{"status": "selected", "handover_slot",
+    /// "vc_start_at", ...}` once the slot is chosen, then `"delivered"` or `"failed"` once publishing ends.
     #[arg(long, value_name = "FILE", requires = "handover_lead_slots")]
-    pub go_file: Option<PathBuf>,
-
-    /// Slot time: write `handover.json`, `handover.env`, `status` and `drip.json` here.
-    #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
 
-    /// Keep running once done, as a service whose files are read later.
-    #[arg(long)]
-    pub keep_alive: bool,
-
-    /// Write the burst report here as JSON.
+    /// Write the per-node report here as JSON.
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
 
@@ -251,6 +244,15 @@ struct NodeStats {
     at_head_s: Option<f64>,
     /// Slot time: seconds after its slot start each block was confirmed.
     confirmed_after_slot_start_s: BTreeMap<u64, f64>,
+    error: Option<String>,
+}
+
+impl NodeStats {
+    fn failed(&self) -> bool {
+        self.error.is_some()
+            || !self.unconfirmed.is_empty()
+            || !self.unconfirmed_envelopes.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -507,7 +509,7 @@ async fn request_body(client: &WorkerClient, block: &Block, envelope: bool) -> R
 
 fn parse_nodes(specs: &[String], el_confirm: &str) -> Result<Vec<Arc<Node>>> {
     let confirm: HashSet<&str> = el_confirm.split(',').filter(|s| !s.is_empty()).collect();
-    specs
+    let nodes: Vec<Arc<Node>> = specs
         .iter()
         .map(|spec| {
             let (name, rest) = spec
@@ -525,7 +527,25 @@ fn parse_nodes(specs: &[String], el_confirm: &str) -> Result<Vec<Arc<Node>>> {
                 stats: Mutex::new(NodeStats::default()),
             }))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    for name in confirm {
+        match nodes.iter().find(|node| node.name == name) {
+            None => bail!("--el-confirm names {name}, which is not one of the nodes"),
+            Some(node) if node.el.is_none() => {
+                bail!("--el-confirm needs {name}'s EL RPC, as {name}=URL@EL_RPC")
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(nodes)
+}
+
+/// Writes `value` to `path` as one line through a temporary file, so readers never see a partial document.
+fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(value)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 pub async fn replay_beacon(args: ReplayBeaconArgs) -> Result<()> {
@@ -657,7 +677,6 @@ async fn burst(
         );
         tasks.push(tokio::spawn(async move {
             let (lock, notify) = &*window;
-            let mut result = Ok(());
             for (index, item) in items.iter().enumerate() {
                 loop {
                     let notified = notify.notified();
@@ -675,7 +694,9 @@ async fn burst(
                     }
                     Ok(false) => break,
                     Err(e) => {
-                        result = Err(e);
+                        if let Ok(mut stats) = node.stats.lock() {
+                            stats.error = Some(format!("{e:#}"));
+                        }
                         break;
                     }
                 }
@@ -687,7 +708,6 @@ async fn burst(
             if let Ok(mut stats) = node.stats.lock() {
                 stats.publish_done_s = Some(started.elapsed().as_secs_f64());
             }
-            result
         }));
     }
 
@@ -716,17 +736,17 @@ async fn burst(
                 all = false;
             }
         }
-        if all {
+        // A worker or node error ends the wait; the report below still records every node.
+        let errored = nodes
+            .iter()
+            .any(|n| n.stats.lock().map(|s| s.error.is_some()).unwrap_or(true));
+        if all || errored {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     for task in tasks {
-        if task.is_finished() {
-            task.await??;
-        } else {
-            task.abort();
-        }
+        task.abort();
     }
 
     let mut node_reports = serde_json::Map::new();
@@ -747,13 +767,11 @@ async fn burst(
         } else {
             "get_envelope"
         });
-        println!("ff-insert {}: {}", node.name, report);
+        info!(node = %node.name, report = %report, "Node");
         node_reports.insert(node.name.clone(), report);
     }
     let finished = now_secs();
-    let gap_slots = ((finished - status.genesis_time as f64) / status.seconds_per_slot as f64)
-        as i64
-        - target.slot as i64;
+    let gap_slots = status.wall_slot() as i64 - target.slot as i64;
     let report = json!({
         "started": started_at,
         "finished": finished,
@@ -765,12 +783,21 @@ async fn burst(
         "nodes": node_reports,
     });
     if let Some(path) = &args.report {
-        std::fs::write(path, serde_json::to_vec_pretty(&report)?)
-            .with_context(|| format!("writing {}", path.display()))?;
+        write_json_atomic(path, &report)?;
+    }
+    let errors: Vec<String> = nodes
+        .iter()
+        .filter_map(|n| {
+            let error = n.stats.lock().ok()?.error.clone()?;
+            Some(format!("{}: {error}", n.name))
+        })
+        .collect();
+    if !errors.is_empty() {
+        bail!("publishing failed: {}", errors.join("; "));
     }
     if gap_slots >= args.max_gap_slots as i64 && !args.no_gap_check {
         bail!(
-            "ff-insert: handover gap is {gap_slots} slots, at or over {}; validators would start too far behind the head",
+            "handover gap is {gap_slots} slots, at or over {}; validators would start too far behind the head",
             args.max_gap_slots
         );
     }
@@ -786,15 +813,19 @@ async fn burst(
         .collect();
     if !missing.is_empty() {
         bail!(
-            "ff-insert: {missing:?} did not reach head {target_root} within {}s",
+            "{missing:?} did not reach head {target_root} within {}s",
             args.timeout
         );
     }
     println!(
-        "ff-insert: all {} nodes at slot {} {target_root} after {:.1}s, gap {gap_slots} slots",
-        nodes.len(),
-        target.slot,
-        started.elapsed().as_secs_f64()
+        "{}",
+        json!({
+            "nodes": nodes.len(),
+            "head_slot": target.slot,
+            "head_root": target_root,
+            "seconds": started.elapsed().as_secs_f64(),
+            "gap_slots": gap_slots,
+        })
     );
     Ok(())
 }
@@ -833,7 +864,7 @@ async fn post_until_confirmed(
     Ok(false)
 }
 
-/// Every node's head is at or past the latest generated block at or before the wall slot.
+/// Every node's head is at or past the latest generated block at or before the wall slot, by root when at it.
 async fn caught_up(beacon: &Beacon, nodes: &[Arc<Node>], blocks: &[Block], wall: u64) -> bool {
     let Some(expected) = blocks.iter().rev().find(|b| b.slot <= wall) else {
         return true;
@@ -850,6 +881,26 @@ async fn caught_up(beacon: &Beacon, nodes: &[Arc<Node>], blocks: &[Block], wall:
     true
 }
 
+/// Waits until every node answers its head, and returns the lowest.
+async fn lowest_head(beacon: &Beacon, nodes: &[Arc<Node>]) -> Result<u64> {
+    let deadline = Instant::now() + NODE_DOWN_TIMEOUT;
+    loop {
+        let mut heads = vec![];
+        for node in nodes {
+            heads.push(beacon.head(node).await.map(|(slot, _)| slot));
+        }
+        if let Some(lowest) = heads
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .and_then(|h| h.into_iter().min())
+        {
+            return Ok(lowest);
+        }
+        ensure!(Instant::now() < deadline, "not every node answers its head");
+        tokio::time::sleep(POST_RETRY).await;
+    }
+}
+
 async fn slot_time(
     args: ReplayBeaconArgs,
     client: WorkerClient,
@@ -859,43 +910,25 @@ async fn slot_time(
     nodes: Vec<Arc<Node>>,
     until: u64,
 ) -> Result<()> {
-    // Start after the lowest head: every node holds the history up to there.
-    let mut lowest = None;
-    let deadline = Instant::now() + NODE_DOWN_TIMEOUT;
-    while lowest.is_none() {
-        let mut heads = vec![];
-        for node in &nodes {
-            heads.push(beacon.head(node).await.map(|(slot, _)| slot));
-        }
-        lowest = heads
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .and_then(|h| h.into_iter().min());
-        ensure!(
-            lowest.is_some() || Instant::now() < deadline,
-            "not every node answers its head"
-        );
-        if lowest.is_none() {
-            tokio::time::sleep(POST_RETRY).await;
-        }
-    }
-    let history_head = lowest.unwrap_or_default();
-    if let Some(out) = &args.out {
-        std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    }
+    // A handover the worker already recorded (a restart of this command) is kept, never chosen again.
+    let recorded = status.cutoff_slot;
+    let history_head = lowest_head(&beacon, &nodes).await?;
+    let last = recorded.unwrap_or(until);
     let blocks: Arc<Vec<Block>> = Arc::new(
         manifest
             .blocks
             .iter()
-            .filter(|b| b.slot > history_head && b.slot <= until)
+            .filter(|b| b.slot > history_head && b.slot <= last)
             .cloned()
             .collect(),
     );
-    let last_slot = blocks.last().map_or(history_head, |b| b.slot);
-    let stop_at = Arc::new(AtomicU64::new(last_slot));
-    println!(
-        "ff-drip: history head {history_head}, {} blocks to slot {last_slot} at slot times",
-        blocks.len()
+    let stop_at = Arc::new(AtomicU64::new(last));
+    info!(
+        history_head,
+        blocks = blocks.len(),
+        last,
+        recorded_cutoff = ?recorded,
+        "Publishing at slot times"
     );
 
     let mut tasks = vec![];
@@ -909,156 +942,148 @@ async fn slot_time(
             status.clone(),
         );
         tasks.push(tokio::spawn(async move {
-            for block in blocks.iter() {
-                let start = status.slot_start(block.slot) as f64;
-                let wait = start - now_secs();
-                if wait > 0.0 {
-                    tokio::time::sleep(Duration::from_secs_f64(wait)).await;
-                }
-                if block.slot > stop_at.load(Ordering::Relaxed) {
-                    break;
-                }
-                if !post_until_confirmed(&beacon, &client, &node, block, false).await? {
-                    if let Ok(mut stats) = node.stats.lock() {
-                        stats.unconfirmed.push(block.slot);
+            let result = async {
+                for block in blocks.iter() {
+                    let start_ms = status.slot_start_ms(block.slot);
+                    let wait_ms = start_ms.saturating_sub((now_secs() * 1000.0) as u64);
+                    if wait_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
-                    break;
-                }
-                if block.has_envelope()
-                    && !post_until_confirmed(&beacon, &client, &node, block, true).await?
-                {
-                    if let Ok(mut stats) = node.stats.lock() {
-                        stats.unconfirmed_envelopes.push(block.slot);
+                    if block.slot > stop_at.load(Ordering::Acquire) {
+                        break;
                     }
-                    break;
+                    if !post_until_confirmed(&beacon, &client, &node, block, false).await? {
+                        if let Ok(mut stats) = node.stats.lock() {
+                            stats.unconfirmed.push(block.slot);
+                        }
+                        break;
+                    }
+                    if block.has_envelope()
+                        && !post_until_confirmed(&beacon, &client, &node, block, true).await?
+                    {
+                        if let Ok(mut stats) = node.stats.lock() {
+                            stats.unconfirmed_envelopes.push(block.slot);
+                        }
+                        break;
+                    }
+                    if let Ok(mut stats) = node.stats.lock() {
+                        stats
+                            .confirmed_after_slot_start_s
+                            .insert(block.slot, now_secs() - start_ms as f64 / 1000.0);
+                    }
                 }
-                if let Ok(mut stats) = node.stats.lock() {
-                    stats
-                        .confirmed_after_slot_start_s
-                        .insert(block.slot, now_secs() - start);
-                }
+                Ok::<_, anyhow::Error>(())
             }
-            Ok::<_, anyhow::Error>(())
+            .await;
+            if let Err(e) = result
+                && let Ok(mut stats) = node.stats.lock()
+            {
+                stats.error = Some(format!("{e:#}"));
+            }
         }));
     }
 
-    let mut handover_failed = None;
+    let mut handover = None;
     if let Some(lead) = args.handover_lead_slots {
-        if let Some(go_file) = &args.go_file {
-            while !go_file.exists() {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        let chosen = match recorded {
+            Some(slot) => Ok((None, slot)),
+            None => {
+                let deadline = Instant::now() + CAUGHT_UP_TIMEOUT;
+                let mut caught = false;
+                while Instant::now() < deadline {
+                    if caught_up(&beacon, &nodes, &manifest.blocks, status.wall_slot()).await {
+                        caught = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if caught {
+                    let wall = status.wall_slot();
+                    match choose_handover_slot(wall, lead, args.handover_slot, last) {
+                        Ok(slot) => {
+                            // Stop before the worker starts refusing what lies past the cutoff.
+                            stop_at.store(slot, Ordering::Release);
+                            client.set_cutoff(slot).await.map(|()| (Some(wall), slot))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let mut heads = vec![];
+                    for node in &nodes {
+                        heads.push(format!(
+                            "{}@{:?}",
+                            node.name,
+                            beacon.head(node).await.map(|h| h.0)
+                        ));
+                    }
+                    Err(anyhow!(
+                        "nodes not at the published head within {}s: {}",
+                        CAUGHT_UP_TIMEOUT.as_secs(),
+                        heads.join(", ")
+                    ))
+                }
             }
-        }
-        let go_at = now_secs();
-        let mut result = json!({ "status": "failed" });
-        let deadline = Instant::now() + CAUGHT_UP_TIMEOUT;
-        let mut caught = false;
-        while Instant::now() < deadline {
-            if caught_up(&beacon, &nodes, &blocks, status.wall_slot()).await {
-                caught = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let chosen = if caught {
-            let wall = status.wall_slot();
-            choose_handover_slot(wall, lead, args.handover_slot, last_slot).map(|slot| (wall, slot))
-        } else {
-            let mut heads = vec![];
-            for node in &nodes {
-                heads.push(format!(
-                    "{}@{:?}",
-                    node.name,
-                    beacon.head(node).await.map(|h| h.0)
-                ));
-            }
-            Err(anyhow!(
-                "nodes not at the dripped head within {}s: {}",
-                CAUGHT_UP_TIMEOUT.as_secs(),
-                heads.join(", ")
-            ))
         };
-        match chosen {
+        let result = match chosen {
             Ok((wall, slot)) => {
-                stop_at.store(slot, Ordering::Relaxed);
-                let vc_start_at = status.slot_start(slot) - args.vc_lead_seconds;
-                result = json!({
-                    "status": "ok",
+                stop_at.store(slot, Ordering::Release);
+                let vc_start_at =
+                    (status.slot_start_ms(slot) / 1000).saturating_sub(args.vc_lead_seconds);
+                json!({
+                    "status": "selected",
                     "handover_slot": slot,
                     "vc_start_at": vc_start_at,
                     "history_head": history_head,
-                    "go_at": go_at,
-                    "caught_up_at": now_secs(),
                     "chosen_wall_slot": wall,
+                    "restored": wall.is_none(),
                     "genesis_time": status.genesis_time,
-                    "seconds_per_slot": status.seconds_per_slot,
-                });
-                println!(
-                    "{}",
-                    json!({ "handover_slot": slot, "vc_start_at": vc_start_at })
-                );
-                if let Some(out) = &args.out {
-                    std::fs::write(
-                        out.join("handover.env"),
-                        format!("FF_HANDOVER_SLOT={slot}\nFF_VC_START_AT={vc_start_at}\n"),
-                    )?;
-                }
+                    "slot_duration_ms": status.slot_duration_ms,
+                })
             }
             Err(e) => {
-                stop_at.store(0, Ordering::Relaxed);
-                result["error"] = json!(format!("{e:#}"));
-                handover_failed = Some(format!("{e:#}"));
+                stop_at.store(0, Ordering::Release);
+                json!({ "status": "failed", "error": format!("{e:#}") })
             }
-        }
-        println!("ff-handover: {result}");
+        };
+        info!(handover = %result, "Handover");
         if let Some(out) = &args.out {
-            std::fs::write(
-                out.join("handover.json"),
-                serde_json::to_vec_pretty(&result)?,
-            )?;
-            std::fs::write(
-                out.join("status"),
-                result["status"].as_str().unwrap_or("failed"),
-            )?;
+            write_json_atomic(out, &result)?;
         }
+        handover = Some(result);
     }
 
-    let mut errors = vec![];
     for task in tasks {
-        if let Err(e) = task.await? {
-            errors.push(format!("{e:#}"));
-        }
+        task.await?;
     }
     let mut report = serde_json::Map::new();
+    let mut failed = vec![];
     for node in &nodes {
         let stats = node.stats.lock().map_err(|_| anyhow!("stats lock"))?;
-        let latest = stats
-            .confirmed_after_slot_start_s
-            .values()
-            .copied()
-            .fold(None, |max: Option<f64>, v| {
-                Some(max.map_or(v, |m| m.max(v)))
-            });
-        println!(
-            "ff-drip {}: {} blocks, latest confirm {latest:?}s after slot start, codes {:?}, unconfirmed {:?}",
-            node.name,
-            stats.confirmed_after_slot_start_s.len(),
-            stats.codes,
-            stats.unconfirmed
-        );
+        if stats.failed() {
+            failed.push(node.name.clone());
+        }
         report.insert(node.name.clone(), serde_json::to_value(&*stats)?);
     }
+    if let Some(path) = &args.report {
+        write_json_atomic(path, &Value::Object(report))?;
+    }
+    let mut result = handover.unwrap_or_else(|| json!({}));
+    if result["status"] != "failed" {
+        result["status"] = json!(if failed.is_empty() {
+            "delivered"
+        } else {
+            "failed"
+        });
+        if !failed.is_empty() {
+            result["error"] = json!(format!("not every block was delivered to {failed:?}"));
+        }
+    }
     if let Some(out) = &args.out {
-        std::fs::write(out.join("drip.json"), serde_json::to_vec_pretty(&report)?)?;
+        write_json_atomic(out, &result)?;
     }
-    if args.keep_alive {
-        std::future::pending::<()>().await;
-    }
-    if let Some(error) = handover_failed {
-        bail!("ff-handover: {error}");
-    }
-    if let Some(error) = errors.first() {
-        bail!("ff-drip: {error}");
+    println!("{result}");
+    if result["status"] == "failed" {
+        bail!("{}", result["error"].as_str().unwrap_or("failed"));
     }
     Ok(())
 }
@@ -1203,5 +1228,95 @@ mod tests {
             body,
             vec![12, 0, 0, 0, 14, 0, 0, 0, 14, 0, 0, 0, 0xaa, 0xbb]
         );
+    }
+
+    #[test]
+    fn el_confirm_names_known_nodes_with_an_el() {
+        let specs = vec![
+            "a=http://a:1@http://ea:2".to_string(),
+            "b=http://b:1".to_string(),
+        ];
+        assert!(
+            parse_nodes(&specs, "a").is_ok_and(|nodes| nodes[0].el_confirm && !nodes[1].el_confirm)
+        );
+        let unknown = parse_nodes(&specs, "c").err().expect("unknown node");
+        assert!(
+            unknown.to_string().contains("not one of the nodes"),
+            "{unknown}"
+        );
+        let no_el = parse_nodes(&specs, "b").err().expect("no EL");
+        assert!(no_el.to_string().contains("EL RPC"), "{no_el}");
+    }
+
+    /// A worker and beacon node in one: blocks from `/v1/blocks/{slot}`, a fixed head, and a block endpoint
+    /// that answers `post_code`.
+    async fn mock(head_slot: u64, head_root: Hash256, post_code: u16) -> String {
+        use axum::routing::{get, post};
+        let app = axum::Router::new()
+            .route("/v1/blocks/{slot}", get(|| async { vec![1u8, 2, 3] }))
+            .route(
+                "/eth/v1/beacon/headers/head",
+                get(move || async move {
+                    axum::Json(json!({"data": {"root": format!("{head_root:?}"),
+                        "header": {"message": {"slot": head_slot.to_string()}}}}))
+                }),
+            )
+            .route(
+                "/eth/v2/beacon/blocks",
+                post(move || async move {
+                    axum::http::StatusCode::from_u16(post_code).expect("status")
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    fn mock_node(url: &str) -> Arc<Node> {
+        parse_nodes(&[format!("n={url}")], "")
+            .expect("node")
+            .remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_503_stops_posting_to_that_node() {
+        let url = mock(0, root(0), 503).await;
+        let node = mock_node(&url);
+        let beacon = Beacon {
+            http: reqwest::Client::new(),
+        };
+        let client = WorkerClient::new(&url).expect("client");
+        let block = manifest(&[1], false, None).blocks.remove(0);
+        let item = Item {
+            block,
+            envelope_only: false,
+        };
+        assert!(
+            !burst_item(&beacon, &client, &node, &item)
+                .await
+                .expect("no error")
+        );
+        let stats = node.stats.lock().expect("stats");
+        assert_eq!(stats.stopped_at_503, Some(1));
+        assert_eq!(stats.posts, 1);
+    }
+
+    #[tokio::test]
+    async fn caught_up_checks_the_root_at_the_expected_slot() {
+        let blocks = manifest(&[1, 2, 3, 5, 6, 9], true, None).blocks;
+        let beacon = Beacon {
+            http: reqwest::Client::new(),
+        };
+        // Wall slot 7: the latest block at or before it is slot 6.
+        let behind = mock_node(&mock(5, root(5), 200).await);
+        assert!(!caught_up(&beacon, &[behind], &blocks, 7).await);
+        let wrong_root = mock_node(&mock(6, root(66), 200).await);
+        assert!(!caught_up(&beacon, &[wrong_root], &blocks, 7).await);
+        let at = mock_node(&mock(6, root(6), 200).await);
+        let past = mock_node(&mock(8, root(1), 200).await);
+        assert!(caught_up(&beacon, &[at, past], &blocks, 7).await);
     }
 }

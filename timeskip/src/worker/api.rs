@@ -1,8 +1,10 @@
-//! The worker's `/v1` API. Every path is fixed, so Kurtosis recipes can poll it.
+//! The worker's `/v1` API. Every path is fixed, so Kurtosis recipes can poll it. File reads, SSZ decoding and
+//! pruning run on the blocking pool, off the two HTTP threads.
 
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +13,7 @@ use serde::Deserialize;
 use ssz::Decode;
 use types::{EthSpec, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Slot};
 
-use super::{State as RunState, Worker};
+use super::{ApiError, State as RunState, Worker};
 
 pub fn router<E: EthSpec>(worker: Arc<Worker>) -> Router {
     Router::new()
@@ -23,6 +25,7 @@ pub fn router<E: EthSpec>(worker: Arc<Worker>) -> Router {
         .route("/v1/payloads/{slot}", get(payload))
         .route("/v1/interchange", get(interchange))
         .route("/v1/prune", post(prune))
+        .route("/v1/cutoff", post(cutoff))
         .with_state(worker)
 }
 
@@ -31,38 +34,57 @@ pub fn error(code: StatusCode, message: impl Into<String>) -> Response {
     (code, axum::Json(body)).into_response()
 }
 
-fn not_ready(worker: &Worker) -> Response {
-    let state = worker.state();
-    let code = if state == RunState::Failed {
-        StatusCode::CONFLICT
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    error(code, format!("the run is {}", state_name(state)))
-}
-
-fn state_name(state: RunState) -> &'static str {
-    match state {
-        RunState::Generating => "generating",
-        RunState::Ready => "ready",
-        RunState::Failed => "failed",
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        error(self.0, self.1)
     }
 }
 
+/// Runs blocking work (file I/O, decoding) on the blocking pool.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        )
+    })?
+}
+
+fn not_ready(worker: &Worker) -> Response {
+    match worker.state() {
+        RunState::Failed => error(StatusCode::CONFLICT, "the run failed"),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "the run is not ready"),
+    }
+}
+
+fn json_bytes(bytes: bytes::Bytes) -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from(bytes),
+    )
+        .into_response()
+}
+
 async fn status(State(worker): State<Arc<Worker>>) -> Response {
-    axum::Json(worker.status_json()).into_response()
+    match blocking(move || Ok(worker.status_json())).await {
+        Ok(status) => axum::Json(status).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn summary(State(worker): State<Arc<Worker>>) -> Response {
     match worker.run() {
-        Some(run) => axum::Json(run.summary_json.clone()).into_response(),
+        Some(run) => json_bytes(run.summary_json.clone()),
         None => not_ready(&worker),
     }
 }
 
+/// Every generated block in slot order, plus the anchor. Roots only: nothing signed.
 async fn manifest(State(worker): State<Arc<Worker>>) -> Response {
-    match worker.manifest() {
-        Some(manifest) => axum::Json(manifest).into_response(),
+    match worker.run() {
+        Some(run) => json_bytes(run.manifest_json.clone()),
         None => not_ready(&worker),
     }
 }
@@ -75,71 +97,67 @@ fn wants_json(headers: &HeaderMap) -> bool {
     accept.contains("application/json") && !accept.contains("application/octet-stream")
 }
 
-/// A slot's generated file: 404 for a slot with no block, 410 once pruned, 503 while not generated yet.
-fn slot_file(
-    worker: &Worker,
-    sub: &str,
-    slot: u64,
-    extension: &str,
-) -> Result<Vec<u8>, Box<Response>> {
-    let pruned_before = worker
-        .pruned_before
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if slot < pruned_before {
-        return Err(Box::new(error(
-            StatusCode::GONE,
-            format!("slot {slot} was pruned (before {pruned_before})"),
-        )));
-    }
-    match worker.complete_through() {
-        Some(last) if slot <= last => {}
-        _ if worker.state() == RunState::Failed => return Err(Box::new(not_ready(worker))),
-        _ => {
-            return Err(Box::new(error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("slot {slot} is not generated yet"),
-            )));
-        }
-    }
-    let path = worker
-        .run_dir()
-        .join(sub)
-        .join(format!("{slot}.{extension}"));
-    std::fs::read(&path).map_err(|e| {
-        Box::new(if e.kind() == std::io::ErrorKind::NotFound {
-            error(StatusCode::NOT_FOUND, format!("no {sub} at slot {slot}"))
-        } else {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("reading {sub}/{slot}: {e}"),
-            )
-        })
-    })
-}
-
-fn ssz_response(bytes: Vec<u8>, version: &str) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (
-                header::HeaderName::from_static("eth-consensus-version"),
-                version.to_string(),
-            ),
-        ],
-        bytes,
-    )
-        .into_response()
-}
-
-fn json_response<T: serde::Serialize>(value: &T, version: &str) -> Response {
+fn with_version(version: &str, response: impl IntoResponse) -> Response {
     (
         [(
             header::HeaderName::from_static("eth-consensus-version"),
             version.to_string(),
         )],
-        axum::Json(serde_json::json!({ "version": version, "data": value })),
+        response,
     )
         .into_response()
+}
+
+enum Encoded {
+    Ssz(Vec<u8>),
+    Json(Vec<u8>),
+}
+
+/// A block or envelope as SSZ, or as `{version, data}` JSON when asked for.
+async fn signed_object<E: EthSpec, T: serde::Serialize + Send + 'static>(
+    worker: Arc<Worker>,
+    kind: &'static str,
+    slot: u64,
+    headers: HeaderMap,
+    decode: fn(&[u8], &types::ChainSpec) -> Option<T>,
+) -> Response {
+    let version = worker
+        .spec
+        .fork_name_at_slot::<E>(Slot::new(slot))
+        .to_string();
+    let json = wants_json(&headers);
+    let result = blocking(move || {
+        let bytes = worker.slot_file(kind, slot, "ssz")?;
+        if !json {
+            return Ok(Encoded::Ssz(bytes));
+        }
+        decode(&bytes, &worker.spec)
+            .and_then(|object| serde_json::to_vec(&object).ok())
+            .map(Encoded::Json)
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("decoding {kind}/{slot}"),
+                )
+            })
+    })
+    .await;
+    match result {
+        Ok(Encoded::Ssz(ssz)) => with_version(
+            &version,
+            ([(header::CONTENT_TYPE, "application/octet-stream")], ssz),
+        ),
+        Ok(Encoded::Json(data)) => {
+            let mut body = format!("{{\"version\":\"{version}\",\"data\":").into_bytes();
+            body.extend_from_slice(&data);
+            body.push(b'}');
+            with_version(
+                &version,
+                ([(header::CONTENT_TYPE, "application/json")], body),
+            )
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn block<E: EthSpec>(
@@ -147,24 +165,10 @@ async fn block<E: EthSpec>(
     Path(slot): Path<u64>,
     headers: HeaderMap,
 ) -> Response {
-    let bytes = match slot_file(&worker, "blocks", slot, "ssz") {
-        Ok(bytes) => bytes,
-        Err(response) => return *response,
-    };
-    let version = worker
-        .spec
-        .fork_name_at_slot::<E>(Slot::new(slot))
-        .to_string();
-    if !wants_json(&headers) {
-        return ssz_response(bytes, &version);
-    }
-    match SignedBeaconBlock::<E>::from_ssz_bytes(&bytes, &worker.spec) {
-        Ok(block) => json_response(&block, &version),
-        Err(e) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("decoding block {slot}: {e:?}"),
-        ),
-    }
+    signed_object::<E, _>(worker, "blocks", slot, headers, |bytes, spec| {
+        SignedBeaconBlock::<E>::from_ssz_bytes(bytes, spec).ok()
+    })
+    .await
 }
 
 async fn envelope<E: EthSpec>(
@@ -172,31 +176,17 @@ async fn envelope<E: EthSpec>(
     Path(slot): Path<u64>,
     headers: HeaderMap,
 ) -> Response {
-    let bytes = match slot_file(&worker, "envelopes", slot, "ssz") {
-        Ok(bytes) => bytes,
-        Err(response) => return *response,
-    };
-    let version = worker
-        .spec
-        .fork_name_at_slot::<E>(Slot::new(slot))
-        .to_string();
-    if !wants_json(&headers) {
-        return ssz_response(bytes, &version);
-    }
-    match SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&bytes) {
-        Ok(envelope) => json_response(&envelope, &version),
-        Err(e) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("decoding envelope {slot}: {e:?}"),
-        ),
-    }
+    signed_object::<E, _>(worker, "envelopes", slot, headers, |bytes, _| {
+        SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(bytes).ok()
+    })
+    .await
 }
 
 /// The `engine_newPayload` JSON-RPC request that imports this slot's payload into an EL.
 async fn payload(State(worker): State<Arc<Worker>>, Path(slot): Path<u64>) -> Response {
-    match slot_file(&worker, "payloads", slot, "json") {
+    match blocking(move || worker.slot_file("payloads", slot, "json")).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(response) => *response,
+        Err(e) => e.into_response(),
     }
 }
 
@@ -225,23 +215,38 @@ async fn interchange(
             }
         },
     };
-    match worker.interchange(through) {
+    match blocking(move || worker.interchange(through)).await {
         Ok(interchange) => axum::Json(interchange).into_response(),
-        Err(e) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => e.into_response(),
     }
 }
 
 #[derive(Deserialize)]
 struct PruneQuery {
     before_slot: u64,
+    #[serde(default)]
+    payloads_only: bool,
 }
 
-/// Deletes the files before `before_slot` once every EL was fed past them; see `Worker::prune`.
+/// Deletes the files before `before_slot`; see `Worker::prune`. Opt-in with `prune: true`.
 async fn prune(State(worker): State<Arc<Worker>>, Query(query): Query<PruneQuery>) -> Response {
-    match worker.prune(query.before_slot) {
+    match blocking(move || worker.prune(query.before_slot, query.payloads_only)).await {
         Ok(pruned_before) => {
             axum::Json(serde_json::json!({ "pruned_before": pruned_before })).into_response()
         }
-        Err(e) => error(StatusCode::CONFLICT, format!("{e:#}")),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CutoffQuery {
+    slot: u64,
+}
+
+/// Records the handover slot; see `Worker::set_cutoff`.
+async fn cutoff(State(worker): State<Arc<Worker>>, Query(query): Query<CutoffQuery>) -> Response {
+    match blocking(move || worker.set_cutoff(query.slot)).await {
+        Ok(slot) => axum::Json(serde_json::json!({ "cutoff_slot": slot })).into_response(),
+        Err(e) => e.into_response(),
     }
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::StatusCode;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::run_files::{Anchor, Manifest};
 use crate::worker::State;
@@ -17,8 +18,10 @@ pub struct Status {
     pub error: Option<String>,
     pub progress: Option<StatusProgress>,
     pub anchor: Option<Anchor>,
+    /// The handover slot recorded on the worker, if any.
+    pub cutoff_slot: Option<u64>,
     pub genesis_time: u64,
-    pub seconds_per_slot: u64,
+    pub slot_duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -26,17 +29,21 @@ pub struct StatusProgress {
     pub finalized_slot: u64,
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 impl Status {
-    pub fn slot_start(&self, slot: u64) -> u64 {
-        self.genesis_time + slot * self.seconds_per_slot
+    /// Unix time in milliseconds at which `slot` starts.
+    pub fn slot_start_ms(&self, slot: u64) -> u64 {
+        self.genesis_time * 1000 + slot * self.slot_duration_ms
     }
 
     pub fn wall_slot(&self) -> u64 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        now.saturating_sub(self.genesis_time) / self.seconds_per_slot
+        now_ms().saturating_sub(self.genesis_time * 1000) / self.slot_duration_ms.max(1)
     }
 }
 
@@ -138,38 +145,63 @@ impl WorkerClient {
         }
     }
 
-    pub async fn prune(&self, before_slot: u64) -> Result<()> {
-        let path = format!("/v1/prune?before_slot={before_slot}");
+    async fn post(&self, path: &str) -> Result<Value> {
         let response = self
             .http
             .post(format!("{}{path}", self.base))
             .send()
             .await?;
-        if !response.status().is_success() {
-            bail!(
-                "POST {path}: HTTP {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            );
-        }
-        Ok(())
-    }
-}
-
-/// A file path or an `http(s)://` URL, such as a worker's `/v1/interchange?through_slot=N`.
-pub async fn fetch(source: &str) -> Result<Vec<u8>> {
-    if source.starts_with("http://") || source.starts_with("https://") {
-        let response = reqwest::get(source).await?;
         let code = response.status();
         let body = response.bytes().await?;
         if !code.is_success() {
             bail!(
-                "GET {source}: HTTP {code}: {}",
+                "POST {path}: HTTP {code}: {}",
                 String::from_utf8_lossy(&body)
             );
         }
-        Ok(body.to_vec())
-    } else {
-        std::fs::read(source).with_context(|| format!("reading {source}"))
+        Ok(serde_json::from_slice(&body)?)
     }
+
+    pub async fn prune(&self, before_slot: u64) -> Result<()> {
+        self.post(&format!("/v1/prune?before_slot={before_slot}"))
+            .await
+            .map(drop)
+    }
+
+    /// Records the handover slot: the worker serves nothing signed after it from then on.
+    pub async fn set_cutoff(&self, slot: u64) -> Result<()> {
+        self.post(&format!("/v1/cutoff?slot={slot}"))
+            .await
+            .map(drop)
+    }
+}
+
+/// A file path or an `http(s)://` URL, such as a worker's `/v1/interchange?through_slot=N`. Connection
+/// errors and 5xx answers are retried; 4xx answers fail at once.
+pub async fn fetch(source: &str) -> Result<Vec<u8>> {
+    if !(source.starts_with("http://") || source.starts_with("https://")) {
+        return std::fs::read(source).with_context(|| format!("reading {source}"));
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let mut last = String::new();
+    for attempt in 0..RETRIES {
+        match http.get(source).send().await {
+            Ok(response) => {
+                let code = response.status();
+                let body = response.bytes().await?;
+                if code.is_success() {
+                    return Ok(body.to_vec());
+                }
+                last = format!("HTTP {code}: {}", String::from_utf8_lossy(&body));
+                if code.is_client_error() {
+                    break;
+                }
+            }
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+    }
+    bail!("GET {source}: {last}")
 }

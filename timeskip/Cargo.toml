@@ -9,12 +9,17 @@ edition = { workspace = true }
 portable = ["bls/supranational-portable"]
 
 [dependencies]
+alloy-consensus = { workspace = true, features = ["k256"] }
+alloy-eips = "1"
 alloy-primitives = { workspace = true }
+alloy-signer = "1"
+alloy-signer-local = { workspace = true, features = ["mnemonic"] }
 anyhow = { workspace = true }
 async-channel = { workspace = true }
 axum = { workspace = true }
 beacon_chain = { workspace = true }
 bls = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 eth2 = { workspace = true }
 eth2_network_config = { workspace = true }
@@ -42,3 +47,7 @@ tracing-subscriber = { workspace = true }
 tree_hash = { workspace = true }
 types = { workspace = true }
 yaml_serde = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }

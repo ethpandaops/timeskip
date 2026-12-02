@@ -91,6 +91,35 @@ pub struct Cli {
     /// (the minority branch of a split).
     #[arg(long, requires = "split_slot")]
     pub expect_prefix_finality: bool,
+
+    /// Per-slot attester records kept, so watermarks can be cut this many slots (with attestations) before the tip.
+    #[arg(long, value_name = "SLOTS", default_value_t = crate::watermark::SLOT_ATTESTER_HISTORY)]
+    pub attester_history: usize,
+
+    /// Gas of storage-writing transactions to put into the builder's pool before each block (0: no load).
+    #[arg(
+        long,
+        value_name = "GAS",
+        default_value_t = 0,
+        requires = "load_rpc_url"
+    )]
+    pub load_gas_per_block: u64,
+
+    /// JSON-RPC endpoint of the builder EL, for the load's transactions.
+    #[arg(long, value_name = "URL")]
+    pub load_rpc_url: Option<String>,
+
+    /// First slot whose block carries load; default 1, or `--split-slot` with a split.
+    #[arg(long, value_name = "SLOT")]
+    pub load_from_slot: Option<u64>,
+
+    /// Gas limit of each load transaction.
+    #[arg(long, value_name = "GAS", default_value_t = 10_000_000)]
+    pub load_tx_gas: u64,
+
+    /// Genesis-funded accounts of the mnemonic (`m/44'/60'/0'/0/i`) that send the load.
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    pub load_senders: usize,
 }
 
 /// Inclusive validator index ranges from the command line.
