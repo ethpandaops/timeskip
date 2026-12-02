@@ -246,7 +246,7 @@ impl Load {
         let latest = self
             .rpc("eth_getBlockByNumber", json!(["latest", false]))
             .await?;
-        let base_fee = parse_quantity(&latest["baseFeePerGas"]).unwrap_or(0) as u128;
+        let base_fee = parse_quantity_u128(&latest["baseFeePerGas"])?;
         let max_fee = base_fee * 4 + TIP;
         let contract = match self.summary.contract {
             Some(contract) => contract,
@@ -298,8 +298,7 @@ impl Load {
         };
         let status = self.rpc("txpool_status", json!([])).await?;
         let pending = parse_quantity(&status["pending"])?;
-        // Enough transactions that the gas they use, not their limits, adds up to the block's load.
-        let wanted = self.config.gas_per_block.div_ceil(tx_gas_used.max(1));
+        let wanted = transactions_per_block(self.config.gas_per_block, tx_gas_used);
         for _ in pending..wanted {
             let sender = self.next_sender;
             self.next_sender = (self.next_sender + 1) % self.senders.len();
@@ -317,8 +316,22 @@ impl Load {
     }
 }
 
+/// Enough transactions that the gas they use, not their limits, adds up to at most the block's load (at least one),
+/// so a target at half the gas limit never pushes the base fee up block after block.
+fn transactions_per_block(gas_per_block: u64, tx_gas_used: u64) -> u64 {
+    (gas_per_block / tx_gas_used.max(1)).max(1)
+}
+
 fn calldata(writes: u64) -> Bytes {
     U256::from(writes).to_be_bytes::<32>().to_vec().into()
+}
+
+fn parse_quantity_u128(value: &Value) -> Result<u128> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| anyhow!("expected a hex quantity, got {value}"))?;
+    u128::from_str_radix(text.trim_start_matches("0x"), 16)
+        .with_context(|| format!("parsing {text}"))
 }
 
 fn parse_quantity(value: &Value) -> Result<u64> {
@@ -351,6 +364,24 @@ mod tests {
             (RUNTIME[0x1c], RUNTIME[0x1d], RUNTIME[0x1e]),
             (0x60, 0x04, 0x56)
         );
+    }
+
+    #[test]
+    fn transactions_never_exceed_the_load_target() {
+        // 12 x 8,432,017 = 101.18M would overshoot a 100M target at half a 200M limit and raise the base fee forever.
+        assert_eq!(transactions_per_block(100_000_000, 8_432_017), 11);
+        assert_eq!(transactions_per_block(100_000_000, 10_000_000), 10);
+        assert_eq!(transactions_per_block(1_000_000, 8_432_017), 1);
+        assert_eq!(transactions_per_block(100_000_000, 0), 100_000_000);
+    }
+
+    #[test]
+    fn base_fee_parses_past_u64() {
+        assert_eq!(
+            parse_quantity_u128(&json!("0x10000000000000000")).unwrap(),
+            1u128 << 64
+        );
+        assert!(parse_quantity_u128(&Value::Null).is_err());
     }
 
     #[test]
