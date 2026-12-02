@@ -1,26 +1,32 @@
 mod cli;
+mod client;
 mod engine_export;
+mod feed;
 mod generator;
+mod interchange;
 mod keys;
 mod network;
 mod output;
+mod replay;
+mod run_files;
 mod signing;
 mod timing;
 mod watermark;
+mod worker;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::Serialize;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use types::{EthSpec, Hash256, MainnetEthSpec, MinimalEthSpec, Slot};
 
-use crate::cli::Cli;
+use crate::cli::{Cli, InterchangeCommand, TOOLS, Tool, Tools};
 use crate::generator::{ChainTip, Generator, GeneratorConfig, Split};
 use crate::timing::{EngineCalls, PhaseSummary};
 use crate::watermark::WatermarkSummary;
@@ -63,7 +69,9 @@ struct Timings {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let tool = std::env::args()
+        .nth(1)
+        .is_some_and(|first| TOOLS.contains(&first.as_str()));
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -73,11 +81,42 @@ async fn main() -> ExitCode {
         .with_ansi(std::io::stdout().is_terminal())
         .init();
 
-    match run(cli).await {
+    let result = if tool {
+        run_tool(Tools::parse().command).await
+    } else {
+        run(Cli::parse()).await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_tool(tool: Tool) -> Result<()> {
+    match tool {
+        Tool::Serve { config } => worker::serve(&config).await,
+        Tool::FeedEngine(args) => feed::feed_engine(args).await,
+        Tool::ReplayBeacon(args) => replay::replay_beacon(args).await,
+        Tool::Interchange(InterchangeCommand::Merge { out, inputs }) => {
+            let mut interchanges = vec![];
+            for input in &inputs {
+                let bytes = client::fetch(input).await?;
+                interchanges.push(
+                    serde_json::from_slice(&bytes)
+                        .with_context(|| format!("parsing the interchange from {input}"))?,
+                );
+            }
+            let merged = interchange::merge(&interchanges)?;
+            let json = serde_json::to_vec(&merged)?;
+            match out {
+                Some(path) => std::fs::write(&path, json)
+                    .with_context(|| format!("writing {}", path.display()))?,
+                None => println!("{}", String::from_utf8_lossy(&json)),
+            }
+            Ok(())
         }
     }
 }

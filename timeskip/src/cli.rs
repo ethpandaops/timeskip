@@ -1,11 +1,22 @@
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 use types::{Address, Epoch, GraffitiString, Slot};
+
+use crate::feed::FeedEngineArgs;
+use crate::replay::ReplayBeaconArgs;
+
+/// Subcommand names; any other first argument is the generator's own command line (`Cli`).
+pub const TOOLS: [&str; 4] = ["serve", "feed-engine", "replay-beacon", "interchange"];
 
 /// Build a finalized chain for every past slot of a devnet whose genesis lies in the past.
 #[derive(Parser, Debug)]
-#[command(name = "timeskip", version)]
+#[command(
+    name = "timeskip",
+    version,
+    after_help = "Also: timeskip serve | feed-engine | replay-beacon | interchange merge (see `timeskip <command> --help`)"
+)]
 pub struct Cli {
     /// Directory holding `config.yaml` and `genesis.ssz` (ethereum-package `el_cl_genesis_data`).
     #[arg(long, value_name = "DIR")]
@@ -99,7 +110,7 @@ impl IndexRanges {
     }
 }
 
-fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
+pub fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
     let parse = |s: &str| {
         s.trim()
             .parse::<usize>()
@@ -122,7 +133,8 @@ fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
     Ok(IndexRanges(ranges))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SigningMode {
     /// One signature per committee with the summed secret keys, inserted straight into the op pool.
     Summed,
@@ -157,4 +169,42 @@ impl Cli {
             },
         }
     }
+}
+
+/// The worker and the tools that read from it.
+#[derive(Parser, Debug)]
+#[command(name = "timeskip", version)]
+pub struct Tools {
+    #[command(subcommand)]
+    pub command: Tool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Tool {
+    /// Generate one run from a worker config, then serve it read-only over HTTP.
+    Serve {
+        /// Worker config (YAML); the mnemonic comes from TIMESKIP_MNEMONIC.
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+    },
+    /// Feed a worker's payloads into ELs up to the run's anchor, while it generates.
+    FeedEngine(FeedEngineArgs),
+    /// Publish a worker's blocks and envelopes into beacon nodes, in a burst or at slot times.
+    ReplayBeacon(ReplayBeaconArgs),
+    /// EIP-3076 slashing-protection interchange helpers.
+    #[command(subcommand)]
+    Interchange(InterchangeCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InterchangeCommand {
+    /// Per-key maximum across interchanges for the same chain; rejects mismatched genesis roots.
+    Merge {
+        /// Write the result here instead of to stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Interchange files or URLs, such as `http://ff-worker:5000/v1/interchange?through_slot=tip`.
+        #[arg(required = true, value_name = "FILE|URL")]
+        inputs: Vec<String>,
+    },
 }
