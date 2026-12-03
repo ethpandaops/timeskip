@@ -585,13 +585,16 @@ async fn replay(args: ReplayBeaconArgs) -> Result<()> {
         .last()
         .map(|b| b.slot)
         .ok_or_else(|| anyhow!("the run has no blocks"))?;
+    // Nothing past the generated history exists to publish or hand over at, including when generation
+    // stopped early (a max slot before the wall clock).
     let until = match args.until.as_str() {
         "tip" => last_slot,
         "wall" => status.wall_slot(),
         slot => slot
             .parse()
             .with_context(|| format!("--until must be a slot, wall or tip, got {slot}"))?,
-    };
+    }
+    .min(last_slot);
     let nodes = parse_nodes(&args.nodes, &args.el_confirm)?;
     let beacon = Beacon {
         http: reqwest::Client::builder().build()?,
