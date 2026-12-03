@@ -125,7 +125,7 @@ Tools that read from a worker, in the same image; results go to stdout as JSON, 
 
 ## Load
 
-`--load-gas-per-block` tops the builder EL's pool up before each block with calls to a small contract that writes the block number to storage until its gas runs out (slots `1..2^20`, created first, then rewritten), so blocks carry real state diffs without unbounded growth. Senders are the genesis-funded accounts `m/44'/60'/0'/0/i` of the mnemonic, so nothing is funded on chain; nothing is sent before `--load-from-slot`, so a split's prefix is the same on every run.
+`--load-gas-per-block` tops the builder EL's pool up before each block with calls to a small contract that writes the block number to a given number of storage slots (slots `1..2^20`, created first, then rewritten; the count per call comes from `eth_estimateGas`, re-estimated every 32 blocks), so blocks carry real state diffs without unbounded growth. The transaction count per block rounds down, so blocks use at most `--load-gas-per-block` and a target at half the gas limit does not raise the base fee. After about 230 loaded blocks of ~100M gas the 2^20 keys are all created and further writes rewrite them. The summary's `load` section reports the gas the blocks really used and how many carried load. Senders are the genesis-funded accounts `m/44'/60'/0'/0/i` of the mnemonic, so nothing is funded on chain; nothing is sent before `--load-from-slot`, so a split's prefix is the same on every run.
 
 ## Output
 

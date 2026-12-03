@@ -229,11 +229,17 @@ struct StoredStatus {
     finished_at: Option<u64>,
 }
 
-/// `<data_dir>/pruned.json`: files before these slots are gone. Written before any file is removed.
+/// `<data_dir>/pruned.json`: files before `before` / `payloads_before` are no longer served, written before any file
+/// is removed. The `cleaned_*` fields say how far the files are actually gone, written after; a prune interrupted
+/// in between resumes the removal on the next request.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-struct Pruned {
-    before: u64,
-    payloads_before: u64,
+pub struct Pruned {
+    pub before: u64,
+    pub payloads_before: u64,
+    #[serde(default)]
+    cleaned_before: u64,
+    #[serde(default)]
+    payloads_cleaned_before: u64,
 }
 
 /// An API failure with its HTTP status.
@@ -448,6 +454,10 @@ impl Worker {
     /// A slot's generated file. 404: no block at the slot; 410: pruned, or after the handover cutoff;
     /// 503: not generated yet; 409: the run failed.
     pub fn slot_file(&self, kind: &str, slot: u64, extension: &str) -> Result<Vec<u8>, ApiError> {
+        // Nothing from a failed run is served, even slots it completed.
+        if self.state() == State::Failed {
+            return Err(ApiError::new(StatusCode::CONFLICT, "the run failed"));
+        }
         if let Some(cutoff) = self.cutoff()
             && slot > cutoff
         {
@@ -468,9 +478,6 @@ impl Worker {
         }
         match self.complete_through() {
             Some(last) if slot <= last => {}
-            _ if self.state() == State::Failed => {
-                return Err(ApiError::new(StatusCode::CONFLICT, "the run failed"));
-            }
             _ => {
                 return Err(ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -501,7 +508,7 @@ impl Worker {
     /// the finalized checkpoint while generating (it never passes the final anchor) and up to the anchor once
     /// ready; with `payloads_only`, payloads up to the run's end. The new boundary is persisted before any
     /// file goes, so a crash or a concurrent read never sees a missing file below it treated as missing data.
-    pub fn prune(&self, before_slot: u64, payloads_only: bool) -> Result<u64, ApiError> {
+    pub fn prune(&self, before_slot: u64, payloads_only: bool) -> Result<Pruned, ApiError> {
         if !self.config.prune {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -533,33 +540,36 @@ impl Worker {
                 format!("cannot prune before slot {before_slot}: only slots before {limit} may go"),
             ));
         }
-        let old = Pruned {
-            before: self.pruned_before.load(Ordering::Acquire),
-            payloads_before: self.pruned_boundary("payloads"),
-        };
-        let new = Pruned {
+        let path = self.config.data_dir.join("pruned.json");
+        let old: Pruned = read_json(&path).unwrap_or_default();
+        let mut new = Pruned {
             before: if payloads_only {
                 old.before
             } else {
                 old.before.max(before_slot)
             },
-            payloads_before: old.payloads_before.max(before_slot),
+            payloads_before: old.payloads_before.max(old.before).max(before_slot),
+            ..old
         };
         let internal =
             |e: anyhow::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
-        write_atomic(
-            &self.config.data_dir.join("pruned.json"),
-            &serde_json::to_vec(&new).map_err(|e| internal(e.into()))?,
-        )
-        .map_err(internal)?;
+        let save = |pruned: &Pruned| {
+            write_atomic(
+                &path,
+                &serde_json::to_vec(pruned).map_err(|e| internal(e.into()))?,
+            )
+            .map_err(internal)
+        };
+        save(&new)?;
         self.pruned_before.store(new.before, Ordering::Release);
         self.payloads_pruned_before
             .store(new.payloads_before, Ordering::Release);
         let dir = self.run_dir();
+        // From where the last removal got to, not from the old serving boundary.
         let ranges = [
-            (old.before..new.before, false),
+            (old.cleaned_before..new.before, false),
             (
-                old.payloads_before.max(new.before)..new.payloads_before,
+                old.payloads_cleaned_before.max(new.before)..new.payloads_before,
                 true,
             ),
         ];
@@ -576,7 +586,10 @@ impl Worker {
                 }
             }
         }
-        Ok(new.before)
+        new.cleaned_before = new.before;
+        new.payloads_cleaned_before = new.payloads_before;
+        save(&new)?;
+        Ok(new)
     }
 
     /// Records the handover slot. From then on nothing signed after it is served: no block, envelope or

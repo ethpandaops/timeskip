@@ -231,9 +231,11 @@ struct PruneQuery {
 /// Deletes the files before `before_slot`; see `Worker::prune`. Opt-in with `prune: true`.
 async fn prune(State(worker): State<Arc<Worker>>, Query(query): Query<PruneQuery>) -> Response {
     match blocking(move || worker.prune(query.before_slot, query.payloads_only)).await {
-        Ok(pruned_before) => {
-            axum::Json(serde_json::json!({ "pruned_before": pruned_before })).into_response()
-        }
+        Ok(pruned) => axum::Json(serde_json::json!({
+            "pruned_before": pruned.before,
+            "payloads_pruned_before": pruned.payloads_before,
+        }))
+        .into_response(),
         Err(e) => e.into_response(),
     }
 }

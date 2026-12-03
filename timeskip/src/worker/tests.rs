@@ -188,7 +188,7 @@ fn prune_while_generating_stops_at_the_reported_finalized_slot_and_never_moves_b
     let w = worker(dir.path(), true);
     assert_eq!(w.prune(32, false).unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(w.prune(31, false).unwrap_err().0, StatusCode::CONFLICT);
-    assert_eq!(w.prune(30, false).unwrap(), 30);
+    assert_eq!(w.prune(30, false).unwrap().before, 30);
     assert!(!dir.path().join("run/blocks/29.ssz").exists());
     assert!(dir.path().join("run/blocks/30.ssz").exists());
     std::fs::write(
@@ -197,14 +197,14 @@ fn prune_while_generating_stops_at_the_reported_finalized_slot_and_never_moves_b
     )
     .unwrap();
     assert_eq!(w.prune(33, false).unwrap_err().0, StatusCode::CONFLICT);
-    assert_eq!(w.prune(32, false).unwrap(), 32);
+    assert_eq!(w.prune(32, false).unwrap().before, 32);
     assert!(!dir.path().join("run/blocks/31.ssz").exists());
     assert!(dir.path().join("run/blocks/32.ssz").exists());
     // The boundary is on disk, and a lower request leaves it.
     let pruned: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("pruned.json")).unwrap()).unwrap();
     assert_eq!(pruned["before"], 32);
-    assert_eq!(w.prune(10, false).unwrap(), 32);
+    assert_eq!(w.prune(10, false).unwrap().before, 32);
     assert_eq!(
         w.slot_file("blocks", 5, "ssz").unwrap_err().0,
         StatusCode::GONE
@@ -229,9 +229,10 @@ fn prune_of_a_ready_run_stops_at_the_anchor_but_payloads_may_go_to_the_end() {
     let w = worker(dir.path(), true);
     w.recover().unwrap();
     assert_eq!(w.prune(65, false).unwrap_err().0, StatusCode::CONFLICT);
-    assert_eq!(w.prune(64, false).unwrap(), 64);
+    assert_eq!(w.prune(64, false).unwrap().before, 64);
     assert!(dir.path().join("run/blocks/64.ssz").exists());
-    w.prune(71, true).unwrap();
+    let pruned = w.prune(71, true).unwrap();
+    assert_eq!((pruned.before, pruned.payloads_before), (64, 71));
     assert!(dir.path().join("run/blocks/70.ssz").exists());
     assert!(!dir.path().join("run/payloads/70.json").exists());
     assert_eq!(
@@ -334,4 +335,37 @@ async fn api_status_codes() {
     let w = Arc::new(worker(dir.path(), true));
     assert_eq!(get(w.clone(), "/v1/blocks/1").await, StatusCode::CONFLICT);
     assert_eq!(get(w.clone(), "/v1/summary").await, StatusCode::CONFLICT);
+}
+
+#[test]
+fn an_interrupted_prune_finishes_removing_on_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run(dir.path(), &slots(1..=70), 64);
+    write_status(dir.path(), "ready");
+    // The boundary was saved, but the worker stopped before removing the files below it.
+    std::fs::write(
+        dir.path().join("pruned.json"),
+        br#"{"before": 32, "payloads_before": 32}"#,
+    )
+    .unwrap();
+    let w = worker(dir.path(), true);
+    w.recover().unwrap();
+    assert!(dir.path().join("run/blocks/10.ssz").exists());
+    assert_eq!(w.prune(20, false).unwrap().before, 32);
+    assert!(!dir.path().join("run/blocks/10.ssz").exists());
+    assert!(!dir.path().join("run/payloads/31.json").exists());
+    assert!(dir.path().join("run/blocks/32.ssz").exists());
+}
+
+#[test]
+fn a_failed_run_serves_no_slot_files() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run(dir.path(), &slots(1..=70), 64);
+    write_status(dir.path(), "failed");
+    let w = worker(dir.path(), false);
+    w.recover().unwrap();
+    assert_eq!(
+        w.slot_file("blocks", 1, "ssz").unwrap_err().0,
+        StatusCode::CONFLICT
+    );
 }

@@ -1,6 +1,6 @@
 //! Deterministic transaction load for generated blocks. From a given slot on, before each block is produced the
-//! builder EL's pool is topped up with calls to a small contract that rewrites storage until its gas runs out, so
-//! every block carries about `gas_per_block` of state writes. Senders are the genesis-funded accounts of the
+//! builder EL's pool is topped up with calls to a small contract that writes a given number of storage slots, sized
+//! from gas estimates so every block carries up to `gas_per_block` of state writes. Senders are the genesis-funded accounts of the
 //! mnemonic (`m/44'/60'/0'/0/i`), so nothing has to be funded on chain, and no transaction is sent before the
 //! starting slot, so a split's prefix stays the same on every run.
 
@@ -44,6 +44,10 @@ const ESTIMATE_EVERY: u64 = 32;
 const FILL: f64 = 0.85;
 
 const DEPLOY_GAS: u64 = 5_000_000;
+/// Slots the deployment may take to be mined before the run fails.
+const DEPLOY_WITHIN_SLOTS: u64 = 8;
+/// How long the builder's JSON-RPC may take to come up.
+const RPC_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIP: u128 = 1_000_000_000;
 
 #[derive(Debug, Clone)]
@@ -70,7 +74,11 @@ pub struct LoadSummary {
     pub tx_gas: u64,
     pub contract: Option<Address>,
     pub transactions_sent: u64,
-    pub slots_loaded: u64,
+    /// Blocks from the first one that could carry load through the last one before the final slot: those with
+    /// gas used, those without, and their total gas used.
+    pub blocks_loaded: u64,
+    pub blocks_without_load: u64,
+    pub gas_used: u64,
     /// Storage writes per transaction at the last estimate.
     pub writes_per_tx: u64,
 }
@@ -83,9 +91,13 @@ pub struct Load {
     next_sender: usize,
     /// The deployment's slot and nonce, until it is mined and its code checked.
     deployed_at: Option<(Slot, u64)>,
-    /// Writes per transaction and the gas such a transaction uses, from the last estimate, and the loaded
-    /// slot it was made at.
+    /// Writes per transaction and the gas such a transaction uses, from the last estimate, and the top-up it was
+    /// made at.
     writes: Option<(u64, u64, u64)>,
+    top_ups: u64,
+    /// The first block that can carry load, and the last block counted into the summary.
+    first_block: Option<u64>,
+    counted_through: u64,
     summary: LoadSummary,
 }
 
@@ -121,8 +133,22 @@ impl Load {
             next_sender: 0,
             deployed_at: None,
             writes: None,
+            top_ups: 0,
+            first_block: None,
+            counted_through: 0,
         };
-        load.chain_id = parse_quantity(&load.rpc("eth_chainId", json!([])).await?)?;
+        // The builder starts alongside the worker and may not answer yet.
+        let deadline = std::time::Instant::now() + RPC_READY_TIMEOUT;
+        load.chain_id = loop {
+            match load.rpc("eth_chainId", json!([])).await {
+                Ok(id) => break parse_quantity(&id)?,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    info!(error = %format!("{e:#}"), "Waiting for the builder's JSON-RPC");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Err(e) => return Err(e.context("the builder's JSON-RPC never answered")),
+            }
+        };
         for index in 0..load.config.senders {
             let signer = MnemonicBuilder::<English>::default()
                 .phrase(mnemonic.trim())
@@ -248,6 +274,19 @@ impl Load {
             .await?;
         let base_fee = parse_quantity_u128(&latest["baseFeePerGas"])?;
         let max_fee = base_fee * 4 + TIP;
+        // What the blocks really carried: each block once, from the first one after load started.
+        let number = parse_quantity(&latest["number"])?;
+        let first_block = *self.first_block.get_or_insert(number + 1);
+        if number >= first_block && number > self.counted_through {
+            let gas = parse_quantity(&latest["gasUsed"])?;
+            if gas > 0 {
+                self.summary.blocks_loaded += 1;
+            } else {
+                self.summary.blocks_without_load += 1;
+            }
+            self.summary.gas_used += gas;
+            self.counted_through = number;
+        }
         let contract = match self.summary.contract {
             Some(contract) => contract,
             None => {
@@ -281,23 +320,34 @@ impl Load {
             }
             self.deployed_at = None;
         }
-        if self.deployed_at.is_some() {
+        if let Some((at, _)) = self.deployed_at {
+            ensure!(
+                slot.as_u64() <= at.as_u64() + DEPLOY_WITHIN_SLOTS,
+                "the load contract's deployment at slot {at} was not mined within {DEPLOY_WITHIN_SLOTS} slots"
+            );
             // Calls wait for the code, which the next block of this run carries.
             return Ok(());
         }
         let (writes, tx_gas_used) = match self.writes {
-            Some((writes, used, at)) if self.summary.slots_loaded < at + ESTIMATE_EVERY => {
-                (writes, used)
-            }
+            Some((writes, used, at)) if self.top_ups < at + ESTIMATE_EVERY => (writes, used),
             _ => {
                 let (writes, used) = self.writes_per_tx(contract).await?;
-                self.writes = Some((writes, used, self.summary.slots_loaded));
+                self.writes = Some((writes, used, self.top_ups));
                 self.summary.writes_per_tx = writes;
                 (writes, used)
             }
         };
-        let status = self.rpc("txpool_status", json!([])).await?;
-        let pending = parse_quantity(&status["pending"])?;
+        // Our own transactions not yet mined, from each sender's nonce: the pool may count others' too, and some
+        // builders update it asynchronously.
+        let mut pending = 0;
+        for sender in &self.senders {
+            let mined = parse_quantity(
+                &self
+                    .rpc("eth_getTransactionCount", json!([sender.address, "latest"]))
+                    .await?,
+            )?;
+            pending += sender.nonce.saturating_sub(mined);
+        }
         let wanted = transactions_per_block(self.config.gas_per_block, tx_gas_used);
         for _ in pending..wanted {
             let sender = self.next_sender;
@@ -311,7 +361,7 @@ impl Load {
             )
             .await?;
         }
-        self.summary.slots_loaded += 1;
+        self.top_ups += 1;
         Ok(())
     }
 }

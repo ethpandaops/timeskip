@@ -20,7 +20,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::Serialize;
 use tracing::{error, info};
@@ -154,6 +154,16 @@ fn millis(started: Instant) -> f64 {
 }
 
 async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
+    ensure!(
+        cli.attester_history > 0,
+        "--attester-history must keep at least one slot of attester records"
+    );
+    if let (Some(from), Some(split)) = (cli.load_from_slot, cli.split_slot) {
+        ensure!(
+            from >= split,
+            "--load-from-slot {from} is before --split-slot {split}: the prefix shared with the other run must carry no load"
+        );
+    }
     let run_started = Instant::now();
     let mut startup_ms = BTreeMap::new();
 
