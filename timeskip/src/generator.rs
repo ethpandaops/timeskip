@@ -332,7 +332,7 @@ impl<E: EthSpec> Generator<E> {
                 let head_state = &self.harness.chain.head_snapshot().beacon_state;
                 // Never past the checkpoint finish() can write as the anchor, which stays behind the wall clock:
                 // a follower feeding ELs up to this checkpoint must not pass the final anchor.
-                let finalized = self.anchor_checkpoint(head_state.finalized_checkpoint());
+                let finalized = self.progress_checkpoint(head_state.finalized_checkpoint());
                 self.output.write_progress(slot.as_u64(), finalized)?;
                 info!(
                     %slot,
@@ -579,6 +579,25 @@ impl<E: EthSpec> Generator<E> {
             .map(|candidate| candidate.state.finalized_checkpoint())
             .filter(|finalized| finalized.epoch < tip_finalized.epoch)
             .unwrap_or(tip_finalized)
+    }
+
+    /// The checkpoint followers may feed and prune up to while generating: never past the anchor `finish()` can
+    /// still pick. The wall clock only moves forward, so a later anchor is at least this one; with no candidate at or
+    /// before the wall clock yet, that is genesis rather than the tip's finalized checkpoint.
+    fn progress_checkpoint(&self, tip_finalized: Checkpoint) -> Checkpoint {
+        let before_wall = self.wall_clock_slot().is_ok_and(|wall| {
+            self.anchor_candidates
+                .iter()
+                .any(|candidate| candidate.block.slot() <= wall)
+        });
+        if before_wall {
+            self.anchor_checkpoint(tip_finalized)
+        } else {
+            Checkpoint {
+                epoch: Epoch::new(0),
+                root: self.genesis_block_root(),
+            }
+        }
     }
 
     /// Writes the finalized checkpoint block, its post-state and envelope under `anchor/`.
