@@ -28,7 +28,7 @@ use types::{ChainSpec, EthSpec, MainnetEthSpec, MinimalEthSpec};
 
 use crate::cli::{Cli, SigningMode};
 use crate::network;
-use crate::run_files::{Anchor, Block, Manifest, Progress, SlotAttesters, Summary};
+use crate::run_files::{Anchor, Block, Manifest, Progress, SlotAttesters, Summary, write_atomic};
 use crate::watermark::SLOT_ATTESTER_HISTORY;
 
 /// The worker config file (`--config`). Paths are the worker's own; the engine JWT is read from a file.
@@ -294,12 +294,6 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
-}
-
 /// The slot files a prune removes; payloads alone when `payloads_only`.
 fn slot_files(slot: u64, payloads_only: bool) -> Vec<String> {
     let mut files = vec![format!("payloads/{slot}.json")];
@@ -322,9 +316,17 @@ impl Worker {
     ) -> Result<Self> {
         let previous: Option<StoredStatus> = read_json(&config.data_dir.join("status.json")).ok();
         let pruned: Pruned = read_json(&config.data_dir.join("pruned.json")).unwrap_or_default();
-        let cutoff = std::fs::read_to_string(config.data_dir.join("cutoff"))
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
+        // A recorded handover must never be forgotten: only a missing file means none was recorded.
+        let cutoff_path = config.data_dir.join("cutoff");
+        let cutoff = match std::fs::read_to_string(&cutoff_path) {
+            Ok(text) => Some(
+                text.trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("parsing {}", cutoff_path.display()))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", cutoff_path.display())),
+        };
         Ok(Self {
             slot_duration_ms: u64::try_from(spec.get_slot_duration().as_millis())?,
             spec,
@@ -429,7 +431,7 @@ impl Worker {
             "progress": progress.map(|p| serde_json::json!({
                 "head_slot": p.head_slot,
                 "finalized_epoch": p.finalized_epoch,
-                "finalized_slot": p.finalized_epoch * self.slots_per_epoch,
+                "finalized_slot": p.finalized_slot,
             })),
             "anchor": run.and_then(|r| r.summary.anchor.clone()),
             "last_slot": run.map(Run::last_slot),
@@ -523,10 +525,7 @@ impl Worker {
                 .ok_or_else(|| {
                     ApiError::new(StatusCode::CONFLICT, "the run has no anchor to prune up to")
                 })?,
-            (_, None) => self
-                .progress()
-                .map(|p| p.finalized_epoch * self.slots_per_epoch)
-                .unwrap_or(0),
+            (_, None) => self.progress().map(|p| p.finalized_slot).unwrap_or(0),
         };
         if before_slot > limit {
             return Err(ApiError::new(
@@ -609,10 +608,24 @@ impl Worker {
                 ),
             ));
         }
-        std::fs::write(self.config.data_dir.join("cutoff"), slot.to_string()).map_err(|e| {
+        // The checkpoint port serves the anchor regardless of the cutoff, so a handover before it would leave
+        // signed history past the handover on offer.
+        if let Some(anchor) = &run.summary.anchor
+            && slot < anchor.slot
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("slot {slot} is before the anchor at slot {}", anchor.slot),
+            ));
+        }
+        write_atomic(
+            &self.config.data_dir.join("cutoff"),
+            slot.to_string().as_bytes(),
+        )
+        .map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("writing cutoff: {e}"),
+                format!("writing cutoff: {e:#}"),
             )
         })?;
         if let Ok(mut cutoff) = self.cutoff.write() {
@@ -667,31 +680,11 @@ impl Worker {
             interchange.data.len(),
             self.config.validator_count
         );
-        let check_files = |block: &Block| -> Result<()> {
-            if block.slot >= self.pruned_boundary("blocks") {
-                let size = std::fs::metadata(dir.join(format!("blocks/{}.ssz", block.slot)))
-                    .with_context(|| format!("block file for slot {}", block.slot))?
-                    .len();
-                ensure!(
-                    size == block.ssz_bytes as u64,
-                    "blocks/{}.ssz has {size} bytes, the manifest says {}",
-                    block.slot,
-                    block.ssz_bytes
-                );
-                ensure!(
-                    !block.has_envelope()
-                        || dir.join(format!("envelopes/{}.ssz", block.slot)).exists(),
-                    "missing envelopes/{}.ssz",
-                    block.slot
-                );
-            }
-            ensure!(
-                block.slot < self.pruned_boundary("payloads")
-                    || dir.join(format!("payloads/{}.json", block.slot)).exists(),
-                "missing payloads/{}.json",
-                block.slot
-            );
-            Ok(())
+        // A feeder may prune while this runs: a file that turns out missing is fine when the boundary has since
+        // passed its slot.
+        let check_files = |block: &Block| {
+            self.check_slot_files(&dir, block)
+                .or_else(|_| self.check_slot_files(&dir, block))
         };
         let mut parent = summary.genesis_block_root;
         let mut previous_slot = 0;
@@ -765,6 +758,33 @@ impl Worker {
             truncated_from,
             anchor,
         })
+    }
+
+    /// One manifest block's files, where they are not pruned.
+    fn check_slot_files(&self, dir: &Path, block: &Block) -> Result<()> {
+        if block.slot >= self.pruned_boundary("blocks") {
+            let size = std::fs::metadata(dir.join(format!("blocks/{}.ssz", block.slot)))
+                .with_context(|| format!("block file for slot {}", block.slot))?
+                .len();
+            ensure!(
+                size == block.ssz_bytes as u64,
+                "blocks/{}.ssz has {size} bytes, the manifest says {}",
+                block.slot,
+                block.ssz_bytes
+            );
+            ensure!(
+                !block.has_envelope() || dir.join(format!("envelopes/{}.ssz", block.slot)).exists(),
+                "missing envelopes/{}.ssz",
+                block.slot
+            );
+        }
+        ensure!(
+            block.slot < self.pruned_boundary("payloads")
+                || dir.join(format!("payloads/{}.json", block.slot)).exists(),
+            "missing payloads/{}.json",
+            block.slot
+        );
+        Ok(())
     }
 
     fn validate_anchor(&self, anchor: &Anchor, manifest: &[Block]) -> Result<beacon::AnchorFiles> {

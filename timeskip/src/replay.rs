@@ -35,7 +35,6 @@ pub const WINDOW: usize = 16;
 /// Slot-time delivery: how long a node may be unreachable or syncing before it is given up.
 const NODE_DOWN_TIMEOUT: Duration = Duration::from_secs(180);
 const POST_RETRY: Duration = Duration::from_millis(500);
-const CAUGHT_UP_TIMEOUT: Duration = Duration::from_secs(240);
 /// Forks whose blocks carry no blobs in the publish request.
 const BARE_BLOCK_FORKS: [&str; 2] = ["gloas", "heze"];
 
@@ -88,6 +87,10 @@ pub struct ReplayBeaconArgs {
     /// Slot time: hand over at this slot instead, provided the wall clock is at least the lead before it.
     #[arg(long, value_name = "SLOT", requires = "handover_lead_slots")]
     pub handover_slot: Option<u64>,
+
+    /// Slot time: how long every node may take to reach the published head before a handover is chosen.
+    #[arg(long, value_name = "SECONDS", default_value_t = 240)]
+    pub caught_up_timeout: u64,
 
     /// Validator clients start this many seconds before the handover slot.
     #[arg(long, default_value_t = 6)]
@@ -334,6 +337,14 @@ impl Beacon {
         Some((slot, data["root"].as_str()?.to_string()))
     }
 
+    /// The root of the node's canonical block at `slot`.
+    async fn canonical_root(&self, node: &Node, slot: u64) -> Option<String> {
+        let doc = self
+            .get_json(&format!("{}/eth/v1/beacon/blocks/{slot}/root", node.url))
+            .await?;
+        Some(doc["data"]["root"].as_str()?.to_string())
+    }
+
     async fn finality(&self, node: &Node) -> Option<Value> {
         let doc = self
             .get_json(&format!(
@@ -542,13 +553,30 @@ fn parse_nodes(specs: &[String], el_confirm: &str) -> Result<Vec<Arc<Node>>> {
 
 /// Writes `value` to `path` as one line through a temporary file, so readers never see a partial document.
 fn write_json_atomic(path: &std::path::Path, value: &Value) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(value)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    crate::run_files::write_atomic(path, &serde_json::to_vec(value)?)
 }
 
 pub async fn replay_beacon(args: ReplayBeaconArgs) -> Result<()> {
+    // Whoever waits on --out must learn of a failure before publishing starts too.
+    let out = args.out.clone();
+    let result = replay(args).await;
+    if let (Err(e), Some(out)) = (&result, &out)
+        && !matches!(
+            std::fs::read(out)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok()),
+            Some(doc) if doc["status"] == "failed"
+        )
+    {
+        write_json_atomic(
+            out,
+            &json!({ "status": "failed", "error": format!("{e:#}") }),
+        )?;
+    }
+    result
+}
+
+async fn replay(args: ReplayBeaconArgs) -> Result<()> {
     let client = WorkerClient::new(&args.worker)?;
     let status = client.wait_ready().await?;
     let manifest = client.manifest().await?;
@@ -864,18 +892,26 @@ async fn post_until_confirmed(
     Ok(false)
 }
 
-/// Every node's head is at or past the latest generated block at or before the wall slot, by root when at it.
+/// Every node's head is at or past the latest generated block at or before the wall slot, on this run's chain:
+/// its canonical block at that slot is the generated one.
 async fn caught_up(beacon: &Beacon, nodes: &[Arc<Node>], blocks: &[Block], wall: u64) -> bool {
     let Some(expected) = blocks.iter().rev().find(|b| b.slot <= wall) else {
         return true;
     };
     let expected_root = format!("{:?}", expected.root);
     for node in nodes {
-        match beacon.head(node).await {
-            Some((slot, root))
-                if slot > expected.slot
-                    || (slot == expected.slot && root.eq_ignore_ascii_case(&expected_root)) => {}
-            _ => return false,
+        let on_chain = match beacon.head(node).await {
+            Some((slot, root)) if slot == expected.slot => {
+                root.eq_ignore_ascii_case(&expected_root)
+            }
+            Some((slot, _)) if slot > expected.slot => beacon
+                .canonical_root(node, expected.slot)
+                .await
+                .is_some_and(|root| root.eq_ignore_ascii_case(&expected_root)),
+            _ => false,
+        };
+        if !on_chain {
+            return false;
         }
     }
     true
@@ -914,14 +950,27 @@ async fn slot_time(
     let recorded = status.cutoff_slot;
     let history_head = lowest_head(&beacon, &nodes).await?;
     let last = recorded.unwrap_or(until);
+    // From the block at the lowest head on: a restart between a block and its envelope left that envelope
+    // unpublished, and posting checks first, so blocks and envelopes a node holds cost one query each.
     let blocks: Arc<Vec<Block>> = Arc::new(
         manifest
             .blocks
             .iter()
-            .filter(|b| b.slot > history_head && b.slot <= last)
+            .filter(|b| b.slot >= history_head && b.slot <= last)
             .cloned()
             .collect(),
     );
+    // After checkpoint sync the anchor block may be missing, so only its envelope is offered, once.
+    let anchor_slot = match args.from {
+        From::Anchor => Some(
+            manifest
+                .anchor
+                .as_ref()
+                .map(|anchor| anchor.slot)
+                .ok_or_else(|| anyhow!("--from anchor: the run has no anchor"))?,
+        ),
+        From::Genesis => None,
+    };
     let stop_at = Arc::new(AtomicU64::new(last));
     info!(
         history_head,
@@ -933,13 +982,14 @@ async fn slot_time(
 
     let mut tasks = vec![];
     for node in &nodes {
-        let (node, blocks, stop_at, beacon, client, status) = (
+        let (node, blocks, stop_at, beacon, client, status, anchor_slot) = (
             node.clone(),
             blocks.clone(),
             stop_at.clone(),
             beacon.clone(),
             client.clone(),
             status.clone(),
+            anchor_slot,
         );
         tasks.push(tokio::spawn(async move {
             let result = async {
@@ -951,6 +1001,29 @@ async fn slot_time(
                     }
                     if block.slot > stop_at.load(Ordering::Acquire) {
                         break;
+                    }
+                    if anchor_slot == Some(block.slot) {
+                        if block.has_envelope()
+                            && !beacon
+                                .confirmed(&node, block, Confirm::AnchorEnvelope)
+                                .await
+                        {
+                            let body = request_body(&client, block, true).await?;
+                            beacon.post(&node, true, body, &block.version).await;
+                            if !beacon
+                                .wait_confirmed(
+                                    &node,
+                                    block,
+                                    Confirm::AnchorEnvelope,
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                && let Ok(mut stats) = node.stats.lock()
+                            {
+                                stats.anchor_envelope_rejected = true;
+                            }
+                        }
+                        continue;
                     }
                     if !post_until_confirmed(&beacon, &client, &node, block, false).await? {
                         if let Ok(mut stats) = node.stats.lock() {
@@ -988,7 +1061,7 @@ async fn slot_time(
         let chosen = match recorded {
             Some(slot) => Ok((None, slot)),
             None => {
-                let deadline = Instant::now() + CAUGHT_UP_TIMEOUT;
+                let deadline = Instant::now() + Duration::from_secs(args.caught_up_timeout);
                 let mut caught = false;
                 while Instant::now() < deadline {
                     if caught_up(&beacon, &nodes, &manifest.blocks, status.wall_slot()).await {
@@ -1018,7 +1091,7 @@ async fn slot_time(
                     }
                     Err(anyhow!(
                         "nodes not at the published head within {}s: {}",
-                        CAUGHT_UP_TIMEOUT.as_secs(),
+                        args.caught_up_timeout,
                         heads.join(", ")
                     ))
                 }
@@ -1041,7 +1114,11 @@ async fn slot_time(
                 })
             }
             Err(e) => {
+                // Nothing may be published once the handover failed: stop every node at once.
                 stop_at.store(0, Ordering::Release);
+                for task in &tasks {
+                    task.abort();
+                }
                 json!({ "status": "failed", "error": format!("{e:#}") })
             }
         };
@@ -1053,7 +1130,11 @@ async fn slot_time(
     }
 
     for task in tasks {
-        task.await?;
+        if let Err(e) = task.await
+            && !e.is_cancelled()
+        {
+            return Err(e.into());
+        }
     }
     let mut report = serde_json::Map::new();
     let mut failed = vec![];
@@ -1248,12 +1329,23 @@ mod tests {
         assert!(no_el.to_string().contains("EL RPC"), "{no_el}");
     }
 
-    /// A worker and beacon node in one: blocks from `/v1/blocks/{slot}`, a fixed head, and a block endpoint
-    /// that answers `post_code`.
+    /// A worker and beacon node in one: blocks from `/v1/blocks/{slot}`, a fixed head, canonical roots
+    /// `root(slot + fork)` and a block endpoint that answers `post_code`.
     async fn mock(head_slot: u64, head_root: Hash256, post_code: u16) -> String {
+        mock_on_fork(head_slot, head_root, post_code, 0).await
+    }
+
+    async fn mock_on_fork(head_slot: u64, head_root: Hash256, post_code: u16, fork: u64) -> String {
+        use axum::extract::Path;
         use axum::routing::{get, post};
         let app = axum::Router::new()
             .route("/v1/blocks/{slot}", get(|| async { vec![1u8, 2, 3] }))
+            .route(
+                "/eth/v1/beacon/blocks/{slot}/root",
+                get(move |Path(slot): Path<u64>| async move {
+                    axum::Json(json!({"data": {"root": format!("{:?}", root(slot + fork))}}))
+                }),
+            )
             .route(
                 "/eth/v1/beacon/headers/head",
                 get(move || async move {
@@ -1315,8 +1407,11 @@ mod tests {
         assert!(!caught_up(&beacon, &[behind], &blocks, 7).await);
         let wrong_root = mock_node(&mock(6, root(66), 200).await);
         assert!(!caught_up(&beacon, &[wrong_root], &blocks, 7).await);
+        // Past it on another fork is not caught up: its block at slot 6 is not the run's.
+        let other_fork = mock_node(&mock_on_fork(8, root(108), 200, 100).await);
+        assert!(!caught_up(&beacon, &[other_fork], &blocks, 7).await);
         let at = mock_node(&mock(6, root(6), 200).await);
-        let past = mock_node(&mock(8, root(1), 200).await);
+        let past = mock_node(&mock(8, root(8), 200).await);
         assert!(caught_up(&beacon, &[at, past], &blocks, 7).await);
     }
 }

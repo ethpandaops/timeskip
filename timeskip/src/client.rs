@@ -47,6 +47,25 @@ impl Status {
     }
 }
 
+/// The worker refused a request (a 4xx answer); asking again gets the same answer.
+#[derive(Debug)]
+pub struct Refused {
+    pub code: StatusCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the worker refused: HTTP {}: {}",
+            self.code, self.message
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 #[derive(Clone)]
 pub struct WorkerClient {
     base: String,
@@ -145,21 +164,30 @@ impl WorkerClient {
         }
     }
 
+    /// POSTs are idempotent here (prune and cutoff), so connection failures and 5xx answers are retried; a 4xx
+    /// answer is the worker refusing the request and fails at once as [`Refused`].
     async fn post(&self, path: &str) -> Result<Value> {
-        let response = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .send()
-            .await?;
-        let code = response.status();
-        let body = response.bytes().await?;
-        if !code.is_success() {
-            bail!(
-                "POST {path}: HTTP {code}: {}",
-                String::from_utf8_lossy(&body)
-            );
+        let url = format!("{}{path}", self.base);
+        let mut last = String::new();
+        for attempt in 0..RETRIES {
+            match self.http.post(&url).send().await {
+                Ok(response) => {
+                    let code = response.status();
+                    let body = response.bytes().await?;
+                    if code.is_success() {
+                        return Ok(serde_json::from_slice(&body)?);
+                    }
+                    let message = String::from_utf8_lossy(&body).into_owned();
+                    if code.is_client_error() {
+                        return Err(Refused { code, message }.into());
+                    }
+                    last = format!("HTTP {code}: {message}");
+                }
+                Err(e) => last = e.to_string(),
+            }
+            tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
         }
-        Ok(serde_json::from_slice(&body)?)
+        bail!("POST {url}: {last}")
     }
 
     pub async fn prune(&self, before_slot: u64) -> Result<()> {
@@ -204,4 +232,35 @@ pub async fn fetch(source: &str) -> Result<Vec<u8>> {
         tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
     }
     bail!("GET {source}: {last}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn worker_answering(code: u16) -> WorkerClient {
+        let app = axum::Router::new().route(
+            "/v1/prune",
+            axum::routing::post(move || async move {
+                (StatusCode::from_u16(code).expect("status"), "{}")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        WorkerClient::new(&url).expect("client")
+    }
+
+    #[tokio::test]
+    async fn a_refused_prune_is_permanent_and_a_5xx_is_not() {
+        let refused = worker_answering(409).await.prune(10).await.unwrap_err();
+        assert!(refused.is::<Refused>(), "{refused:#}");
+        let forbidden = worker_answering(403).await.prune(10).await.unwrap_err();
+        assert!(forbidden.is::<Refused>(), "{forbidden:#}");
+        let unavailable = worker_answering(500).await.prune(10).await.unwrap_err();
+        assert!(!unavailable.is::<Refused>(), "{unavailable:#}");
+        assert!(worker_answering(200).await.prune(10).await.is_ok());
+    }
 }

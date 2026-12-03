@@ -112,15 +112,15 @@ API port, all paths fixed:
 | `GET /v1/blocks/{slot}`, `/v1/envelopes/{slot}` | SSZ, or `{version, data}` JSON with `Accept: application/json` |
 | `GET /v1/payloads/{slot}` | the `engine_newPayload` request |
 | `GET /v1/interchange?through_slot=N\|tip` | EIP-3076 watermark for a handover after slot N; needs an epoch of kept attester records before N |
-| `POST /v1/cutoff?slot=N` | records the handover slot: nothing signed after it (blocks, envelopes, payloads, watermarks) is served again |
-| `POST /v1/prune?before_slot=N[&payloads_only=true]` | opt-in; deletes files up to the finalized checkpoint while generating, the anchor once ready, or payloads up to the end |
+| `POST /v1/cutoff?slot=N` | records the handover slot (at or after the anchor): nothing signed after it (blocks, envelopes, payloads, watermarks) is served again; the record survives restarts and an unreadable one stops the worker |
+| `POST /v1/prune?before_slot=N[&payloads_only=true]` | opt-in; deletes files before the finalized checkpoint block's slot while generating, before the anchor once ready, or payloads up to the end; 403 when disabled, 409 past the limit |
 
 Slot files answer 404 for an empty slot, 410 once pruned or after the cutoff, 503 before they are generated and 409 for a failed run. The beacon port serves the anchor as a checkpoint beacon API at its root (finalized state, block and envelope, genesis, spec), since Prysm drops path prefixes.
 
 Tools that read from a worker, in the same image; results go to stdout as JSON, logs to stderr:
 
-- `timeskip feed-engine --worker URL --jwt-secret FILE [--prune] name=http://el:8551 ...` feeds ELs up to the anchor while the run generates, ending at the anchor payload.
-- `timeskip replay-beacon --worker URL [--from anchor] [--until wall|tip|N] name=http://beacon:5052[@http://el:8545] ...` publishes blocks and envelopes in a burst; with `--slot-time` at slot times, and with `--handover-lead-slots L --out FILE` it picks the handover slot once every node holds the current block, records it with `POST /v1/cutoff`, and writes `{status, handover_slot, vc_start_at, ...}` (`selected`, then `delivered` or `failed`). A restart keeps a recorded cutoff.
+- `timeskip feed-engine --worker URL --jwt-secret FILE [--prune] name=http://el:8551 ...` feeds ELs up to the anchor while the run generates, ending at the anchor payload. With `--prune`, a worker that refuses (403/409) fails the command.
+- `timeskip replay-beacon --worker URL [--from anchor] [--until wall|tip|N] name=http://beacon:5052[@http://el:8545] ...` publishes blocks and envelopes in a burst; with `--slot-time` at slot times, and with `--handover-lead-slots L --out FILE` it picks the handover slot once every node holds the current block, records it with `POST /v1/cutoff`, and writes `{status, handover_slot, vc_start_at, ...}` (`selected`, then `delivered` or `failed`). A restart keeps a recorded cutoff and resumes from the lowest node head, publishing that slot's envelope if it is missing. `--caught-up-timeout` (default 240 s) bounds the wait before the handover; any failure, even before publishing starts, writes `{"status": "failed", "error"}` to `--out`.
 - `timeskip interchange merge [--out FILE] FILE|URL ...` takes each key's maximum across interchanges for the same chain.
 
 ## Load

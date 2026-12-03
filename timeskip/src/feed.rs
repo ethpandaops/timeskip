@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::client::{SlotFile, WorkerClient};
+use crate::client::{Refused, SlotFile, WorkerClient};
 use crate::worker::State;
 
 const FCU_EVERY: u64 = 32;
@@ -276,7 +276,7 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
 
     let mut pruned = 0;
     let mut ready_at = None;
-    let failure = loop {
+    let mut failure = loop {
         if tasks.iter().all(|task| task.is_finished()) {
             break None;
         }
@@ -340,9 +340,13 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
                 .min()
                 .unwrap_or(0);
             if keep_from > pruned {
-                // A failed prune is retried on the next poll; it only costs disk.
+                // A worker that refuses (prune disabled, or past its limit) refuses every time; anything else
+                // is retried on the next poll, as it only costs disk.
                 match client.prune(keep_from).await {
                     Ok(()) => pruned = keep_from,
+                    Err(e) if e.is::<Refused>() => {
+                        break Some(format!("--prune: {e:#}"));
+                    }
                     Err(e) => warn!("prune before slot {keep_from} failed: {e:#}"),
                 }
             }
@@ -364,8 +368,14 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
         && reports.iter().all(|r| r.error.is_none())
     {
         // The beacon nodes start from the anchor, so nothing before it is read again.
-        if let Err(e) = client.prune(anchor_slot).await {
-            warn!("prune before the anchor slot {anchor_slot} failed: {e:#}");
+        match client.prune(anchor_slot).await {
+            Ok(()) => {}
+            Err(e) if e.is::<Refused>() => {
+                failure = Some(format!(
+                    "--prune before the anchor slot {anchor_slot}: {e:#}"
+                ));
+            }
+            Err(e) => warn!("prune before the anchor slot {anchor_slot} failed: {e:#}"),
         }
     }
     let report = json!({
@@ -375,8 +385,7 @@ pub async fn feed_engine(args: FeedEngineArgs) -> Result<()> {
         "els": reports,
     });
     if let Some(path) = &args.report {
-        std::fs::write(path, serde_json::to_vec_pretty(&report)?)
-            .with_context(|| format!("writing {}", path.display()))?;
+        crate::run_files::write_atomic(path, &serde_json::to_vec_pretty(&report)?)?;
     }
     for r in &reports {
         info!(el = %r.el, report = %serde_json::to_string(r)?, "EL");

@@ -84,6 +84,8 @@ pub struct SlotAttesters {
 pub struct Progress {
     pub head_slot: u64,
     pub finalized_epoch: u64,
+    /// The finalized checkpoint block's slot: at or before the epoch's first slot.
+    pub finalized_slot: u64,
 }
 
 /// `GET /v1/manifest`: every generated block in slot order, plus the anchor.
@@ -91,4 +93,12 @@ pub struct Progress {
 pub struct Manifest {
     pub anchor: Option<Anchor>,
     pub blocks: Vec<Block>,
+}
+
+/// Replaces `path` through a temporary file, so readers and restarts never see a partial document.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }

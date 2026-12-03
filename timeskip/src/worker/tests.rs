@@ -180,10 +180,22 @@ fn prune_while_generating_stops_at_the_reported_finalized_slot_and_never_moves_b
     write_run(dir.path(), &slots(1..=70), 64);
     std::fs::write(
         dir.path().join("run/progress.json"),
-        br#"{"head_slot": 70, "finalized_epoch": 1, "finalized_root": "0x00"}"#,
+        // Epoch 1's first slot (32) is empty, so its checkpoint block is the one at slot 30: nothing from 30 on
+        // may go, though 32 is the epoch's start.
+        br#"{"head_slot": 70, "finalized_epoch": 1, "finalized_root": "0x00", "finalized_slot": 30}"#,
     )
     .unwrap();
     let w = worker(dir.path(), true);
+    assert_eq!(w.prune(32, false).unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(w.prune(31, false).unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(w.prune(30, false).unwrap(), 30);
+    assert!(!dir.path().join("run/blocks/29.ssz").exists());
+    assert!(dir.path().join("run/blocks/30.ssz").exists());
+    std::fs::write(
+        dir.path().join("run/progress.json"),
+        br#"{"head_slot": 70, "finalized_epoch": 1, "finalized_root": "0x00", "finalized_slot": 32}"#,
+    )
+    .unwrap();
     assert_eq!(w.prune(33, false).unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(w.prune(32, false).unwrap(), 32);
     assert!(!dir.path().join("run/blocks/31.ssz").exists());
@@ -237,6 +249,8 @@ fn the_cutoff_hides_everything_signed_after_it() {
     let w = worker(dir.path(), false);
     w.recover().unwrap();
     assert_eq!(w.set_cutoff(71).unwrap_err().0, StatusCode::CONFLICT);
+    // Before the anchor, which the checkpoint port serves regardless.
+    assert_eq!(w.set_cutoff(63).unwrap_err().0, StatusCode::CONFLICT);
     assert_eq!(w.set_cutoff(66).unwrap(), 66);
     assert_eq!(w.set_cutoff(66).unwrap(), 66);
     assert_eq!(w.set_cutoff(67).unwrap_err().0, StatusCode::CONFLICT);
@@ -256,6 +270,18 @@ fn the_cutoff_hides_everything_signed_after_it() {
         w.slot_file("envelopes", 70, "ssz").unwrap_err().0,
         StatusCode::GONE
     );
+    // An unreadable record fails the start instead of silently dropping the handover.
+    std::fs::write(dir.path().join("cutoff"), b"6\0").unwrap();
+    assert!(
+        Worker::new(
+            config(dir.path(), false),
+            ChainSpec::mainnet(),
+            32,
+            0,
+            beacon::NetworkFiles::empty(),
+        )
+        .is_err()
+    );
 }
 
 async fn get(worker: Arc<Worker>, path: &str) -> StatusCode {
@@ -273,7 +299,7 @@ async fn api_status_codes() {
     write_run(dir.path(), &[1, 2, 4, 32, 40], 32);
     std::fs::write(
         dir.path().join("run/progress.json"),
-        br#"{"head_slot": 32, "finalized_epoch": 0, "finalized_root": "0x00"}"#,
+        br#"{"head_slot": 32, "finalized_epoch": 0, "finalized_root": "0x00", "finalized_slot": 0}"#,
     )
     .unwrap();
     let w = Arc::new(worker(dir.path(), true));

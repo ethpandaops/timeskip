@@ -133,8 +133,7 @@ async fn run_tool(tool: Tool) -> Result<()> {
             let merged = interchange::merge(&interchanges)?;
             let json = serde_json::to_vec(&merged)?;
             match out {
-                Some(path) => std::fs::write(&path, json)
-                    .with_context(|| format!("writing {}", path.display()))?,
+                Some(path) => run_files::write_atomic(&path, &json)?,
                 None => println!("{}", String::from_utf8_lossy(&json)),
             }
             Ok(())
