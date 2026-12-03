@@ -410,7 +410,13 @@ impl<E: EthSpec> Generator<E> {
         // boost root, fork choice checks each node on the walk from the justified root against the
         // boosted block's ancestors, which is quadratic in the unfinalized chain's length. Each
         // branch has a single chain, so the boost never changes the head; without it, a Gloas
-        // payload is FULL on its own (`should_extend_payload`).
+        // payload is FULL on its own (`should_extend_payload`). Lighthouse measures the block delay in
+        // whole seconds, so round the deadline up: 3999 ms would read as 3 s, still boosted.
+        let attestation_due = Duration::from_secs(
+            spec.get_attestation_due::<E>(slot)
+                .as_millis()
+                .div_ceil(1000) as u64,
+        );
         let slot_start = self
             .harness
             .chain
@@ -420,7 +426,7 @@ impl<E: EthSpec> Generator<E> {
         self.harness
             .chain
             .slot_clock
-            .set_current_time(slot_start + spec.get_attestation_due::<E>(slot));
+            .set_current_time(slot_start + attestation_due);
         if let Some(split) = &self.split
             && split.slot == slot
         {
