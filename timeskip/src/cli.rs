@@ -1,11 +1,22 @@
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Deserialize;
 use types::{Address, Epoch, GraffitiString, Slot};
+
+use crate::feed::FeedEngineArgs;
+use crate::replay::ReplayBeaconArgs;
+
+/// Subcommand names; any other first argument is the generator's own command line (`Cli`).
+pub const TOOLS: [&str; 4] = ["serve", "feed-engine", "replay-beacon", "interchange"];
 
 /// Build a finalized chain for every past slot of a devnet whose genesis lies in the past.
 #[derive(Parser, Debug)]
-#[command(name = "timeskip", version)]
+#[command(
+    name = "timeskip",
+    version,
+    after_help = "Also: timeskip serve | feed-engine | replay-beacon | interchange merge (see `timeskip <command> --help`)"
+)]
 pub struct Cli {
     /// Directory holding `config.yaml` and `genesis.ssz` (ethereum-package `el_cl_genesis_data`).
     #[arg(long, value_name = "DIR")]
@@ -80,6 +91,35 @@ pub struct Cli {
     /// (the minority branch of a split).
     #[arg(long, requires = "split_slot")]
     pub expect_prefix_finality: bool,
+
+    /// Per-slot attester records kept, so watermarks can be cut this many slots (with attestations) before the tip.
+    #[arg(long, value_name = "SLOTS", default_value_t = crate::watermark::SLOT_ATTESTER_HISTORY)]
+    pub attester_history: usize,
+
+    /// Gas of storage-writing transactions to put into the builder's pool before each block (0: no load).
+    #[arg(
+        long,
+        value_name = "GAS",
+        default_value_t = 0,
+        requires = "load_rpc_url"
+    )]
+    pub load_gas_per_block: u64,
+
+    /// JSON-RPC endpoint of the builder EL, for the load's transactions.
+    #[arg(long, value_name = "URL")]
+    pub load_rpc_url: Option<String>,
+
+    /// First slot whose block carries load; default 1, or `--split-slot` with a split.
+    #[arg(long, value_name = "SLOT")]
+    pub load_from_slot: Option<u64>,
+
+    /// Gas limit of each load transaction.
+    #[arg(long, value_name = "GAS", default_value_t = 10_000_000)]
+    pub load_tx_gas: u64,
+
+    /// Genesis-funded accounts of the mnemonic (`m/44'/60'/0'/0/i`) that send the load.
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    pub load_senders: usize,
 }
 
 /// Inclusive validator index ranges from the command line.
@@ -99,7 +139,7 @@ impl IndexRanges {
     }
 }
 
-fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
+pub fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
     let parse = |s: &str| {
         s.trim()
             .parse::<usize>()
@@ -122,7 +162,8 @@ fn parse_index_ranges(value: &str) -> Result<IndexRanges, String> {
     Ok(IndexRanges(ranges))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SigningMode {
     /// One signature per committee with the summed secret keys, inserted straight into the op pool.
     Summed,
@@ -157,4 +198,42 @@ impl Cli {
             },
         }
     }
+}
+
+/// The worker and the tools that read from it.
+#[derive(Parser, Debug)]
+#[command(name = "timeskip", version)]
+pub struct Tools {
+    #[command(subcommand)]
+    pub command: Tool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Tool {
+    /// Generate one run from a worker config, then serve it read-only over HTTP.
+    Serve {
+        /// Worker config (YAML); the mnemonic comes from TIMESKIP_MNEMONIC.
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+    },
+    /// Feed a worker's payloads into ELs up to the run's anchor, while it generates.
+    FeedEngine(FeedEngineArgs),
+    /// Publish a worker's blocks and envelopes into beacon nodes, in a burst or at slot times.
+    ReplayBeacon(ReplayBeaconArgs),
+    /// EIP-3076 slashing-protection interchange helpers.
+    #[command(subcommand)]
+    Interchange(InterchangeCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InterchangeCommand {
+    /// Per-key maximum across interchanges for the same chain; rejects mismatched genesis roots.
+    Merge {
+        /// Write the result here instead of to stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Interchange files or URLs, such as `http://ff-worker:5000/v1/interchange?through_slot=tip`.
+        #[arg(required = true, value_name = "FILE|URL")]
+        inputs: Vec<String>,
+    },
 }

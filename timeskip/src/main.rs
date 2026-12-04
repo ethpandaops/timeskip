@@ -1,26 +1,33 @@
 mod cli;
+mod client;
 mod engine_export;
+mod feed;
 mod generator;
+mod interchange;
 mod keys;
+mod load;
 mod network;
 mod output;
+mod replay;
+mod run_files;
 mod signing;
 mod timing;
 mod watermark;
+mod worker;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::Serialize;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use types::{EthSpec, Hash256, MainnetEthSpec, MinimalEthSpec, Slot};
 
-use crate::cli::Cli;
+use crate::cli::{Cli, InterchangeCommand, TOOLS, Tool, Tools};
 use crate::generator::{ChainTip, Generator, GeneratorConfig, Split};
 use crate::timing::{EngineCalls, PhaseSummary};
 use crate::watermark::WatermarkSummary;
@@ -40,6 +47,8 @@ struct Summary {
     #[serde(flatten)]
     tip: ChainTip,
     wall_clock_slot_at_end: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    load: Option<load::LoadSummary>,
     watermarks: WatermarkSummary,
     timings: Timings,
 }
@@ -63,21 +72,71 @@ struct Timings {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("timeskip=info,warn")),
-        )
-        .with_target(false)
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    let tool = std::env::args()
+        .nth(1)
+        .is_some_and(|first| TOOLS.contains(&first.as_str()));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("timeskip=info,warn"));
+    if tool {
+        // The tools print their results on stdout; logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(std::io::stderr().is_terminal())
+            .with_writer(std::io::stderr)
+            .init();
+        // As a container's PID 1, nothing ends the process on SIGTERM unless it says so.
+        tokio::spawn(async {
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                term.recv().await;
+                std::process::exit(143);
+            }
+        });
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(std::io::stdout().is_terminal())
+            .init();
+    }
 
-    match run(cli).await {
+    let result = if tool {
+        run_tool(Tools::parse().command).await
+    } else {
+        run(Cli::parse()).await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_tool(tool: Tool) -> Result<()> {
+    match tool {
+        Tool::Serve { config } => worker::serve(&config).await,
+        Tool::FeedEngine(args) => feed::feed_engine(args).await,
+        Tool::ReplayBeacon(args) => replay::replay_beacon(args).await,
+        Tool::Interchange(InterchangeCommand::Merge { out, inputs }) => {
+            let mut interchanges = vec![];
+            for input in &inputs {
+                let bytes = client::fetch(input).await?;
+                interchanges.push(
+                    serde_json::from_slice(&bytes)
+                        .with_context(|| format!("parsing the interchange from {input}"))?,
+                );
+            }
+            let merged = interchange::merge(&interchanges)?;
+            let json = serde_json::to_vec(&merged)?;
+            match out {
+                Some(path) => run_files::write_atomic(&path, &json)?,
+                None => println!("{}", String::from_utf8_lossy(&json)),
+            }
+            Ok(())
         }
     }
 }
@@ -95,6 +154,16 @@ fn millis(started: Instant) -> f64 {
 }
 
 async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
+    ensure!(
+        cli.attester_history > 0,
+        "--attester-history must keep at least one slot of attester records"
+    );
+    if let (Some(from), Some(split)) = (cli.load_from_slot, cli.split_slot) {
+        ensure!(
+            from >= split,
+            "--load-from-slot {from} is before --split-slot {split}: the prefix shared with the other run must carry no load"
+        );
+    }
     let run_started = Instant::now();
     let mut startup_ms = BTreeMap::new();
 
@@ -151,9 +220,28 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
             output_dir: cli.output_dir.clone(),
             write_json: !cli.no_json,
             split,
+            ahead_slots: cli.ahead_slots,
+            attester_history: cli.attester_history,
         },
     )?;
     startup_ms.insert("build_harness", millis(started));
+    if cli.load_gas_per_block > 0
+        && let Some(rpc_url) = &cli.load_rpc_url
+    {
+        generator.load = Some(
+            load::Load::new(
+                load::LoadConfig {
+                    rpc_url: rpc_url.clone(),
+                    from_slot: Slot::new(cli.load_from_slot.or(cli.split_slot).unwrap_or(1)),
+                    gas_per_block: cli.load_gas_per_block,
+                    tx_gas: cli.load_tx_gas,
+                    senders: cli.load_senders,
+                },
+                &cli.mnemonic,
+            )
+            .await?,
+        );
+    }
     info!(
         genesis_time = generator.genesis_time(),
         genesis_block_root = ?generator.genesis_block_root(),
@@ -206,6 +294,7 @@ async fn generate<E: EthSpec>(cli: Cli) -> Result<()> {
         missed_slots,
         tip,
         wall_clock_slot_at_end: generator.wall_clock_slot().ok().map(|slot| slot.as_u64()),
+        load: generator.load.as_ref().map(|load| load.summary().clone()),
         watermarks: generator.watermarks().summary(),
         timings: Timings {
             startup_ms,

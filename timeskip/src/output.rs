@@ -147,12 +147,21 @@ impl OutputWriter {
     }
 
     /// Latest epoch boundary and finalized checkpoint, replaced atomically so followers never read a partial file.
+    /// `finalized_slot` is the checkpoint block's own slot, which is before the epoch's first slot when that slot
+    /// is empty; 0 for the genesis block.
     pub fn write_progress(&self, head_slot: u64, finalized: Checkpoint) -> Result<()> {
         let tmp = self.dir.join("progress.json.tmp");
+        let finalized_slot = self
+            .manifest
+            .iter()
+            .rev()
+            .find(|entry| entry.root == finalized.root)
+            .map_or(0, |entry| entry.slot);
         let document = serde_json::json!({
             "head_slot": head_slot,
             "finalized_epoch": finalized.epoch.as_u64(),
             "finalized_root": finalized.root,
+            "finalized_slot": finalized_slot,
         });
         fs::write(&tmp, serde_json::to_vec(&document)?)
             .with_context(|| format!("writing {}", tmp.display()))?;

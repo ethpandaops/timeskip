@@ -9,16 +9,23 @@ edition = { workspace = true }
 portable = ["bls/supranational-portable"]
 
 [dependencies]
+alloy-consensus = { workspace = true, features = ["k256"] }
+alloy-eips = "1"
 alloy-primitives = { workspace = true }
+alloy-signer = "1"
+alloy-signer-local = { workspace = true, features = ["mnemonic"] }
 anyhow = { workspace = true }
 async-channel = { workspace = true }
+axum = { workspace = true }
 beacon_chain = { workspace = true }
 bls = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 eth2 = { workspace = true }
 eth2_network_config = { workspace = true }
 eth2_wallet = { workspace = true }
 eip_3076 = { workspace = true }
+ethereum_serde_utils = { workspace = true }
 ethereum_ssz = { workspace = true }
 execution_layer = { workspace = true }
 futures = { workspace = true }
@@ -26,6 +33,7 @@ hex = { workspace = true }
 metrics = { workspace = true }
 proto_array = { workspace = true }
 rayon = { workspace = true }
+reqwest = { workspace = true }
 sensitive_url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,8 +41,13 @@ slot_clock = { workspace = true }
 ssz_types = { workspace = true }
 state_processing = { workspace = true }
 task_executor = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tree_hash = { workspace = true }
 types = { workspace = true }
+yaml_serde = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }
